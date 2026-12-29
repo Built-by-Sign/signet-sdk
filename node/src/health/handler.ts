@@ -80,20 +80,28 @@ export class HealthHandler {
     let allOk = true;
 
     try {
-      for (const [name, checker] of snapshot) {
-        if (signal.aborted) {
-          checks[name] =
-            signal.reason instanceof Error
-              ? signal.reason.message
-              : String(signal.reason ?? 'aborted');
-          allOk = false;
-          continue;
-        }
-        try {
-          await runCheckerWithAbort(checker, signal);
-          checks[name] = 'ok';
-        } catch (err) {
-          checks[name] = err instanceof Error ? err.message : String(err);
+      const results = await Promise.all(
+        snapshot.map(async ([name, checker]): Promise<[string, string, boolean]> => {
+          if (signal.aborted) {
+            return [
+              name,
+              signal.reason instanceof Error
+                ? signal.reason.message
+                : String(signal.reason ?? 'aborted'),
+              false,
+            ];
+          }
+          try {
+            await runCheckerWithAbort(checker, signal);
+            return [name, 'ok', true];
+          } catch (err) {
+            return [name, err instanceof Error ? err.message : String(err), false];
+          }
+        }),
+      );
+      for (const [name, status, ok] of results) {
+        checks[name] = status;
+        if (!ok) {
           allOk = false;
         }
       }
@@ -122,14 +130,14 @@ export class HealthHandler {
 
   /** Node `http` request listener for `/readyz`. */
   readyHandler(): (req: IncomingMessage, res: ServerResponse) => Promise<void> {
-    return async (req, res) => {
+    return async (_req, res) => {
       const controller = new AbortController();
       const onClose = () => {
         if (!res.writableEnded) {
           controller.abort(new Error('request aborted'));
         }
       };
-      req.once('close', onClose);
+      res.once('close', onClose);
       try {
         const result = await this.checkReady(controller.signal);
         if (res.writableEnded) {
@@ -139,7 +147,7 @@ export class HealthHandler {
         res.setHeader('Content-Type', 'application/json');
         res.end(JSON.stringify(result.checks));
       } finally {
-        req.off('close', onClose);
+        res.off('close', onClose);
       }
     };
   }

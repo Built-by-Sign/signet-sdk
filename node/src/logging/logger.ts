@@ -10,6 +10,7 @@ import type { LogLevel } from '../config.js';
 import {
   getServiceLogFields,
   getTraceLogFields,
+  KEY_ERROR,
   KEY_LEVEL,
   KEY_MESSAGE,
   KEY_TIMESTAMP,
@@ -70,22 +71,93 @@ export interface CreateLoggerOptions {
   bindings?: Record<string, unknown>;
 }
 
-function serializeAttributeValue(value: unknown): unknown {
-  if (value instanceof Error) {
-    return {
-      name: value.name,
-      message: value.message,
-      ...(value.stack ? { stack: value.stack } : {}),
-    };
+function serializeError(err: Error, seen: WeakSet<object>): Record<string, unknown> {
+  const out: Record<string, unknown> = {
+    name: err.name,
+    message: err.message,
+    ...(err.stack ? { stack: err.stack } : {}),
+  };
+  const code = (err as { code?: unknown }).code;
+  if (typeof code === 'string' || typeof code === 'number') {
+    out.code = code;
   }
-  return value;
+  const cause = (err as { cause?: unknown }).cause;
+  if (cause !== undefined) {
+    out.cause = sanitizeValue(cause, seen);
+  }
+  return out;
+}
+
+function sanitizeValue(value: unknown, seen: WeakSet<object>): unknown {
+  if (value === null || value === undefined) {
+    return value;
+  }
+  const t = typeof value;
+  if (t === 'string' || t === 'boolean') {
+    return value;
+  }
+  if (t === 'number') {
+    return Number.isFinite(value) ? value : String(value);
+  }
+  if (t === 'bigint') {
+    return value.toString();
+  }
+  if (t === 'symbol' || t === 'function') {
+    return String(value);
+  }
+  if (value instanceof Date) {
+    return Number.isNaN(value.getTime()) ? 'Invalid Date' : value.toISOString();
+  }
+  if (typeof value === 'object') {
+    if (seen.has(value)) {
+      return '[Circular]';
+    }
+    seen.add(value);
+    try {
+      if (value instanceof Error) {
+        return serializeError(value, seen);
+      }
+      if (Array.isArray(value)) {
+        return value.map((item) => (item === undefined ? null : sanitizeValue(item, seen)));
+      }
+      if (typeof (value as { toJSON?: unknown }).toJSON === 'function') {
+        try {
+          const jsonVal = (value as { toJSON(): unknown }).toJSON();
+          if (jsonVal !== value) {
+            return sanitizeValue(jsonVal, seen);
+          }
+        } catch {
+          return '[Unserializable]';
+        }
+      }
+      const out: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(value)) {
+        if (v !== undefined) {
+          out[k] = sanitizeValue(v, seen);
+        }
+      }
+      return out;
+    } finally {
+      seen.delete(value);
+    }
+  }
+  return String(value);
+}
+
+function safeJSONStringify(value: unknown): string {
+  try {
+    return JSON.stringify(sanitizeValue(value, new WeakSet<object>()));
+  } catch {
+    return JSON.stringify({ error: 'failed to serialize log record' });
+  }
 }
 
 function normalizeAttributes(attrs: Record<string, unknown>): Record<string, unknown> {
   const out: Record<string, unknown> = {};
+  const seen = new WeakSet<object>();
   for (const [k, v] of Object.entries(attrs)) {
     if (v !== undefined) {
-      out[k] = serializeAttributeValue(v);
+      out[k] = sanitizeValue(v, seen);
     }
   }
   return out;
@@ -103,12 +175,12 @@ export function createJSONSink(options: JSONSinkOptions = {}): LogSink {
         return;
       }
       const payload: Record<string, unknown> = {
+        ...record.attributes,
         [KEY_TIMESTAMP]: record.time.toISOString(),
         [KEY_LEVEL]: record.level.toUpperCase(),
         [KEY_MESSAGE]: record.message,
-        ...record.attributes,
       };
-      write(`${JSON.stringify(payload)}\n`);
+      write(`${safeJSONStringify(payload)}\n`);
     },
   };
 }
@@ -160,22 +232,24 @@ class DefaultSignetLogger implements SignetLogger {
   ): void {
     const activeCtx = ctx ?? otelContext.active();
     const now = new Date();
-    const userAttrs = normalizeAttributes({
+    const rawMerged = {
       ...this.bindings,
       ...(attributes ?? {}),
-    });
+    };
+    const rawException = rawMerged[KEY_ERROR] instanceof Error ? rawMerged[KEY_ERROR] : undefined;
+    const userAttrs = normalizeAttributes(rawMerged);
 
     if (this.sink) {
       const traceFields = getTraceLogFields(activeCtx);
-      // Service and trace fields are placed at the top level, then user attributes.
+      // Service and trace fields take precedence over user attributes so core correlation keys cannot be clobbered.
       this.sink.emit({
         time: now,
         level,
         message,
         attributes: {
+          ...userAttrs,
           ...this.serviceFields,
           ...traceFields,
-          ...userAttrs,
         },
         context: activeCtx,
       });
@@ -189,6 +263,7 @@ class DefaultSignetLogger implements SignetLogger {
         severityText: severity.severityText,
         body: message,
         attributes: userAttrs as Record<string, AnyValue>,
+        ...(rawException !== undefined ? { exception: rawException } : {}),
         context: activeCtx,
       });
     }

@@ -82,4 +82,62 @@ describe('health', () => {
     expect(result.statusCode).toBe(503);
     expect(result.checks.slow).toBeTruthy();
   });
+
+  it('runs readiness checkers concurrently rather than sequentially', async () => {
+    const health = createHealthHandler({ readyTimeoutMs: 120 });
+    health.register('dep-a', async () => {
+      await new Promise((resolve) => setTimeout(resolve, 60));
+    });
+    health.register('dep-b', async () => {
+      await new Promise((resolve) => setTimeout(resolve, 60));
+    });
+    health.register('dep-c', async () => {
+      await new Promise((resolve) => setTimeout(resolve, 60));
+    });
+
+    const result = await health.checkReady();
+    expect(result.ok).toBe(true);
+    expect(result.statusCode).toBe(200);
+    expect(result.checks).toEqual({
+      'dep-a': 'ok',
+      'dep-b': 'ok',
+      'dep-c': 'ok',
+    });
+  });
+
+  it('does not falsely abort /readyz when upstream middleware consumes req stream', async () => {
+    const health = createHealthHandler();
+    health.register('db', async (signal) => {
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          if (signal.aborted) {
+            reject(new Error('unexpectedly aborted'));
+          } else {
+            resolve();
+          }
+        }, 30);
+        signal.addEventListener(
+          'abort',
+          () => {
+            clearTimeout(timer);
+            reject(new Error('aborted'));
+          },
+          { once: true },
+        );
+      });
+    });
+
+    const server = createServer((req, res) => {
+      // Simulates Express/NestJS body-parser or middleware draining req
+      req.resume();
+      void health.readyHandler()(req, res);
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    servers.push(server);
+    const { port } = server.address() as AddressInfo;
+
+    const res = await fetch(`http://127.0.0.1:${port}/readyz`);
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ db: 'ok' });
+  });
 });

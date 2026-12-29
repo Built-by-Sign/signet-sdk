@@ -9,6 +9,13 @@ import {
 
 export const ATTR_APP_ERROR_CODE = 'app.error.code';
 
+const ERROR_STATUS_TAGGED_SPANS = new WeakSet<Span>();
+
+/** @internal */
+export function hasRecordedAppErrorStatus(span: Span): boolean {
+  return ERROR_STATUS_TAGGED_SPANS.has(span);
+}
+
 export interface RecordAppErrorOptions {
   /** Target span; defaults to the currently active span. */
   span?: Span;
@@ -43,9 +50,11 @@ export function recordAppError(
     span.recordException(error);
     if (markSpanError) {
       span.setStatus({ code: SpanStatusCode.ERROR, message: error.message });
+      ERROR_STATUS_TAGGED_SPANS.add(span);
     }
   } else if (markSpanError && code) {
     span.setStatus({ code: SpanStatusCode.ERROR, message: code });
+    ERROR_STATUS_TAGGED_SPANS.add(span);
   }
 }
 

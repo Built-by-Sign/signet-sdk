@@ -195,22 +195,61 @@ describe('contrib/express & propagation', () => {
     expect(spans).toHaveLength(1);
     const span = spans[0]!;
     expect(span.status.code).toBe(SpanStatusCode.ERROR);
+    expect(span.status.message).toBe('quota exceeded');
     expect(span.attributes['app.error.code']).toBe('CLAIM_QUOTA_EXCEEDED');
     expect(span.attributes['http.response.status_code']).toBe(500);
     expect(span.events.some((e) => e.name === 'exception')).toBe(true);
   });
 
-  it('skips configured ignorePaths such as /healthz and /readyz', () => {
+  it('does not record default status 200 when client aborts before headers are sent', async () => {
     const middleware = createExpressMiddleware({
       tracer: tracerProvider.getTracer('test-svc'),
       meter: meterProvider.getMeter('test-svc'),
     });
 
-    let nextCalled = false;
-    middleware({ method: 'GET', originalUrl: '/healthz' }, new FakeResponse(), () => {
-      nextCalled = true;
+    const req: ExpressRequestLike = {
+      method: 'GET',
+      originalUrl: '/api/slow',
+      headers: {},
+    };
+    const res = new FakeResponse(); // default statusCode=200, writableEnded=false
+
+    middleware(req, res, () => {
+      res.emit('close');
     });
-    expect(nextCalled).toBe(true);
+
+    const spans = spanExporter.getFinishedSpans();
+    expect(spans).toHaveLength(1);
+    expect(spans[0]!.attributes['http.request.aborted']).toBe(true);
+    expect(spans[0]!.attributes['http.response.status_code']).toBeUndefined();
+
+    const collected = await metricReader.collect();
+    const duration = collected.resourceMetrics.scopeMetrics
+      .flatMap((sm) => sm.metrics)
+      .find((m) => m.descriptor.name === 'http.server.request.duration');
+    expect(duration?.dataPoints[0]?.attributes['http.response.status_code']).toBeUndefined();
+  });
+
+  it('skips configured ignorePaths consistently including stateful /g regexes', () => {
+    const middleware = createExpressMiddleware({
+      tracer: tracerProvider.getTracer('test-svc'),
+      meter: meterProvider.getMeter('test-svc'),
+      ignorePaths: ['/healthz', /^\/internal\//g],
+    });
+
+    for (let i = 0; i < 4; i++) {
+      let nextCalled = false;
+      middleware({ method: 'GET', originalUrl: '/internal/ping' }, new FakeResponse(), () => {
+        nextCalled = true;
+      });
+      expect(nextCalled).toBe(true);
+    }
+
+    let healthCalled = false;
+    middleware({ method: 'GET', originalUrl: '/healthz' }, new FakeResponse(), () => {
+      healthCalled = true;
+    });
+    expect(healthCalled).toBe(true);
     expect(spanExporter.getFinishedSpans()).toHaveLength(0);
   });
 });

@@ -8,6 +8,7 @@ import {
   type Meter,
   type Tracer,
 } from '@opentelemetry/api';
+import { hasRecordedAppErrorStatus } from '../../observable/span.js';
 import type { IncomingHeadersLike } from '../../tracing/propagation.js';
 import { extractTraceContext } from '../../tracing/propagation.js';
 
@@ -26,6 +27,7 @@ export interface ExpressRequestLike {
 
 export interface ExpressResponseLike {
   statusCode: number;
+  headersSent?: boolean;
   writableEnded?: boolean;
   once(event: 'finish' | 'close', listener: () => void): unknown;
   off?(event: 'finish' | 'close', listener: () => void): unknown;
@@ -126,8 +128,13 @@ function shouldIgnorePath(
       if (pathname === rule) {
         return true;
       }
-    } else if (rule.test(pathname)) {
-      return true;
+    } else {
+      if (rule.global || rule.sticky) {
+        rule.lastIndex = 0;
+      }
+      if (rule.test(pathname)) {
+        return true;
+      }
     }
   }
   return false;
@@ -222,14 +229,19 @@ export function createExpressMiddleware(
       removeEventListener(res, 'finish', onFinish);
       removeEventListener(res, 'close', onClose);
 
-      const statusCode = res.statusCode;
+      const abortedWithoutResponse = aborted && !res.writableEnded;
+      const hasResponseStatus =
+        (!abortedWithoutResponse || Boolean(res.headersSent)) &&
+        Number.isInteger(res.statusCode) &&
+        res.statusCode > 0;
+      const statusCode = hasResponseStatus ? res.statusCode : undefined;
       const route = resolveRoute(req);
 
       if (route) {
         span.setAttribute('http.route', route);
         span.updateName(`${method} ${route}`);
       }
-      if (Number.isInteger(statusCode) && statusCode > 0) {
+      if (statusCode !== undefined) {
         span.setAttribute('http.response.status_code', statusCode);
       }
 
@@ -237,12 +249,14 @@ export function createExpressMiddleware(
         const error = err instanceof Error ? err : new Error(String(err));
         span.recordException(error);
         span.setStatus({ code: SpanStatusCode.ERROR, message: error.message });
-      } else if (statusCode >= 500) {
-        span.setStatus({
-          code: SpanStatusCode.ERROR,
-          message: `HTTP ${statusCode}`,
-        });
-      } else if (aborted && !res.writableEnded) {
+      } else if (statusCode !== undefined && statusCode >= 500) {
+        if (!hasRecordedAppErrorStatus(span)) {
+          span.setStatus({
+            code: SpanStatusCode.ERROR,
+            message: `HTTP ${statusCode}`,
+          });
+        }
+      } else if (abortedWithoutResponse) {
         span.setAttribute('http.request.aborted', true);
       }
 
@@ -252,9 +266,7 @@ export function createExpressMiddleware(
         histogram.record(durationSec, {
           'http.request.method': method,
           ...(route ? { 'http.route': route } : {}),
-          ...(Number.isInteger(statusCode) && statusCode > 0
-            ? { 'http.response.status_code': statusCode }
-            : {}),
+          ...(statusCode !== undefined ? { 'http.response.status_code': statusCode } : {}),
         });
       }
 

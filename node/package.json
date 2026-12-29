@@ -30,54 +30,104 @@
   },
   "exports": {
     ".": {
-      "types": "./dist/index.d.ts",
-      "import": "./dist/index.js",
-      "require": "./dist/index.cjs"
+      "import": {
+        "types": "./dist/index.d.ts",
+        "default": "./dist/index.js"
+      },
+      "require": {
+        "types": "./dist/index.d.cts",
+        "default": "./dist/index.cjs"
+      }
     },
     "./otlp": {
-      "types": "./dist/otlp/index.d.ts",
-      "import": "./dist/otlp/index.js",
-      "require": "./dist/otlp/index.cjs"
+      "import": {
+        "types": "./dist/otlp/index.d.ts",
+        "default": "./dist/otlp/index.js"
+      },
+      "require": {
+        "types": "./dist/otlp/index.d.cts",
+        "default": "./dist/otlp/index.cjs"
+      }
     },
     "./tracing": {
-      "types": "./dist/tracing/index.d.ts",
-      "import": "./dist/tracing/index.js",
-      "require": "./dist/tracing/index.cjs"
+      "import": {
+        "types": "./dist/tracing/index.d.ts",
+        "default": "./dist/tracing/index.js"
+      },
+      "require": {
+        "types": "./dist/tracing/index.d.cts",
+        "default": "./dist/tracing/index.cjs"
+      }
     },
     "./metrics": {
-      "types": "./dist/metrics/index.d.ts",
-      "import": "./dist/metrics/index.js",
-      "require": "./dist/metrics/index.cjs"
+      "import": {
+        "types": "./dist/metrics/index.d.ts",
+        "default": "./dist/metrics/index.js"
+      },
+      "require": {
+        "types": "./dist/metrics/index.d.cts",
+        "default": "./dist/metrics/index.cjs"
+      }
     },
     "./logging": {
-      "types": "./dist/logging/index.d.ts",
-      "import": "./dist/logging/index.js",
-      "require": "./dist/logging/index.cjs"
+      "import": {
+        "types": "./dist/logging/index.d.ts",
+        "default": "./dist/logging/index.js"
+      },
+      "require": {
+        "types": "./dist/logging/index.d.cts",
+        "default": "./dist/logging/index.cjs"
+      }
     },
     "./runtime": {
-      "types": "./dist/runtime/index.d.ts",
-      "import": "./dist/runtime/index.js",
-      "require": "./dist/runtime/index.cjs"
+      "import": {
+        "types": "./dist/runtime/index.d.ts",
+        "default": "./dist/runtime/index.js"
+      },
+      "require": {
+        "types": "./dist/runtime/index.d.cts",
+        "default": "./dist/runtime/index.cjs"
+      }
     },
     "./health": {
-      "types": "./dist/health/index.d.ts",
-      "import": "./dist/health/index.js",
-      "require": "./dist/health/index.cjs"
+      "import": {
+        "types": "./dist/health/index.d.ts",
+        "default": "./dist/health/index.js"
+      },
+      "require": {
+        "types": "./dist/health/index.d.cts",
+        "default": "./dist/health/index.cjs"
+      }
     },
     "./observable": {
-      "types": "./dist/observable/index.d.ts",
-      "import": "./dist/observable/index.js",
-      "require": "./dist/observable/index.cjs"
+      "import": {
+        "types": "./dist/observable/index.d.ts",
+        "default": "./dist/observable/index.js"
+      },
+      "require": {
+        "types": "./dist/observable/index.d.cts",
+        "default": "./dist/observable/index.cjs"
+      }
     },
     "./contrib/express": {
-      "types": "./dist/contrib/express/index.d.ts",
-      "import": "./dist/contrib/express/index.js",
-      "require": "./dist/contrib/express/index.cjs"
+      "import": {
+        "types": "./dist/contrib/express/index.d.ts",
+        "default": "./dist/contrib/express/index.js"
+      },
+      "require": {
+        "types": "./dist/contrib/express/index.d.cts",
+        "default": "./dist/contrib/express/index.cjs"
+      }
     },
     "./contrib/nestjs": {
-      "types": "./dist/contrib/nestjs/index.d.ts",
-      "import": "./dist/contrib/nestjs/index.js",
-      "require": "./dist/contrib/nestjs/index.cjs"
+      "import": {
+        "types": "./dist/contrib/nestjs/index.d.ts",
+        "default": "./dist/contrib/nestjs/index.js"
+      },
+      "require": {
+        "types": "./dist/contrib/nestjs/index.d.cts",
+        "default": "./dist/contrib/nestjs/index.cjs"
+      }
     }
   },
   "scripts": {

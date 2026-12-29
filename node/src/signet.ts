@@ -244,7 +244,7 @@ export class Signet {
  * enabled signals initialize successfully. If any provider fails to initialize,
  * previously created resources are cleaned up before rethrowing.
  */
-export function init(input: SignetConfig): Signet {
+function initWithEnv(input: SignetConfig, env?: NodeJS.ProcessEnv): Signet {
   const headers = resolveHeaders(input.otlpHeaders);
   const clonedTls = input.otlpTls ? cloneTLSConfig(input.otlpTls) : undefined;
   const instanceId = input.instanceId || hostname();
@@ -292,7 +292,7 @@ export function init(input: SignetConfig): Signet {
   let tracerProvider: TracerProvider | undefined;
 
   try {
-    const resource = buildResource(cfg);
+    const resource = buildResource(cfg, env);
 
     // --- Logging (registered first so close() flushes logs last) ---
     if (cfg.logging.enabled) {
@@ -401,6 +401,16 @@ export function init(input: SignetConfig): Signet {
 }
 
 /**
+ * Initializes enabled observability signals (metrics, tracing, logging).
+ * Global OTel providers and the W3C propagator are registered only after all
+ * enabled signals initialize successfully. If any provider fails to initialize,
+ * previously created resources are cleaned up before rethrowing.
+ */
+export function init(input: SignetConfig): Signet {
+  return initWithEnv(input);
+}
+
+/**
  * Convenience wrapper that resolves `SignetConfig` from environment variables
  * via `configFromEnv()` and initializes Signet in one call.
  */
@@ -408,5 +418,5 @@ export function initFromEnv(
   overrides?: ConfigFromEnvOverrides,
   env?: NodeJS.ProcessEnv,
 ): Signet {
-  return init(configFromEnv(overrides, env));
+  return initWithEnv(configFromEnv(overrides, env), env);
 }

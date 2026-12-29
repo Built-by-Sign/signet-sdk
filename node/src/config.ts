@@ -179,8 +179,21 @@ export interface ConfigFromEnvOverrides extends Partial<SignetConfig> {
   defaultEnabledWhenEndpointSet?: boolean;
 }
 
+function firstNonEmpty(...values: Array<string | undefined>): string | undefined {
+  for (const raw of values) {
+    if (raw === undefined) {
+      continue;
+    }
+    const trimmed = raw.trim();
+    if (trimmed !== '') {
+      return trimmed;
+    }
+  }
+  return undefined;
+}
+
 function parseBoolEnv(raw: string | undefined): boolean | undefined {
-  if (raw === undefined) {
+  if (raw === undefined || raw.trim() === '') {
     return undefined;
   }
   const normalized = raw.trim().toLowerCase();
@@ -246,36 +259,34 @@ export function configFromEnv(
   const { defaultEnabledWhenEndpointSet = true, ...restOverrides } = overrides;
 
   const serviceName =
-    restOverrides.serviceName ??
-    env.OTEL_SERVICE_NAME?.trim() ??
-    env.SIGNET_SERVICE_NAME?.trim() ??
-    '';
+    restOverrides.serviceName !== undefined
+      ? restOverrides.serviceName
+      : (firstNonEmpty(env.OTEL_SERVICE_NAME, env.SIGNET_SERVICE_NAME) ?? '');
 
   const serviceVersion =
-    restOverrides.serviceVersion ??
-    env.OTEL_SERVICE_VERSION?.trim() ??
-    env.SIGNET_SERVICE_VERSION?.trim();
+    restOverrides.serviceVersion !== undefined
+      ? restOverrides.serviceVersion
+      : firstNonEmpty(env.OTEL_SERVICE_VERSION, env.SIGNET_SERVICE_VERSION);
 
   const instanceId =
-    restOverrides.instanceId ??
-    env.OTEL_SERVICE_INSTANCE_ID?.trim() ??
-    env.POD_NAME?.trim();
+    restOverrides.instanceId !== undefined
+      ? restOverrides.instanceId
+      : firstNonEmpty(env.OTEL_SERVICE_INSTANCE_ID, env.POD_NAME);
 
   const environment =
-    restOverrides.environment ??
-    env.OTEL_ENVIRONMENT?.trim() ??
-    env.APP_ENV?.trim() ??
-    env.NODE_ENV?.trim();
+    restOverrides.environment !== undefined
+      ? restOverrides.environment
+      : firstNonEmpty(env.OTEL_ENVIRONMENT, env.APP_ENV, env.NODE_ENV);
 
   const namespace =
-    restOverrides.namespace ??
-    env.K8S_NAMESPACE_NAME?.trim() ??
-    env.POD_NAMESPACE?.trim();
+    restOverrides.namespace !== undefined
+      ? restOverrides.namespace
+      : firstNonEmpty(env.K8S_NAMESPACE_NAME, env.POD_NAMESPACE);
 
   const otlpEndpoint =
-    restOverrides.otlpEndpoint ??
-    env.OTEL_ENDPOINT?.trim() ??
-    env.OTEL_EXPORTER_OTLP_ENDPOINT?.trim();
+    restOverrides.otlpEndpoint !== undefined
+      ? restOverrides.otlpEndpoint
+      : firstNonEmpty(env.OTEL_ENDPOINT, env.OTEL_EXPORTER_OTLP_ENDPOINT);
 
   const isSecureEndpoint = Boolean(
     otlpEndpoint && (otlpEndpoint.startsWith('https://') || otlpEndpoint.startsWith('grpcs://')),
@@ -283,9 +294,9 @@ export function configFromEnv(
 
   let otlpTls = restOverrides.otlpTls;
   if (otlpTls === undefined && isSecureEndpoint) {
-    const caFile = env.OTEL_EXPORTER_OTLP_CERTIFICATE?.trim();
-    const certFile = env.OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE?.trim();
-    const keyFile = env.OTEL_EXPORTER_OTLP_CLIENT_KEY?.trim();
+    const caFile = firstNonEmpty(env.OTEL_EXPORTER_OTLP_CERTIFICATE);
+    const certFile = firstNonEmpty(env.OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE);
+    const keyFile = firstNonEmpty(env.OTEL_EXPORTER_OTLP_CLIENT_KEY);
     if (caFile) {
       otlpTls = tlsConfigFromFiles({
         caFile,
@@ -297,7 +308,7 @@ export function configFromEnv(
 
   let otlpHeaders = restOverrides.otlpHeaders;
   if (otlpHeaders === undefined) {
-    const apiKey = env.SIGNET_OTLP_API_KEY?.trim();
+    const apiKey = firstNonEmpty(env.SIGNET_OTLP_API_KEY);
     if (apiKey) {
       otlpHeaders = { Authorization: `Bearer ${apiKey}` };
     }
@@ -320,24 +331,24 @@ export function configFromEnv(
   const envLogLevel = parseLogLevelEnv(env.SIGNET_LOGGING_LEVEL);
 
   const metrics: MetricsConfig = {
+    ...(envPushIntervalMs !== undefined ? { pushIntervalMs: envPushIntervalMs } : {}),
+    ...restOverrides.metrics,
     enabled:
       restOverrides.metrics?.enabled ??
       envMetricsEnabled ??
       (defaultSignalEnabled || Boolean(restOverrides.metrics?.readers?.length)),
-    ...(envPushIntervalMs !== undefined ? { pushIntervalMs: envPushIntervalMs } : {}),
-    ...restOverrides.metrics,
   };
 
   const tracing: TracingConfig = {
-    enabled: restOverrides.tracing?.enabled ?? envTracingEnabled ?? defaultSignalEnabled,
     ...(envSampleRatio !== undefined ? { sampleRatio: envSampleRatio } : {}),
     ...restOverrides.tracing,
+    enabled: restOverrides.tracing?.enabled ?? envTracingEnabled ?? defaultSignalEnabled,
   };
 
   const logging: LoggingConfig = {
-    enabled: restOverrides.logging?.enabled ?? envLoggingEnabled ?? defaultSignalEnabled,
     ...(envLogLevel !== undefined ? { level: envLogLevel } : {}),
     ...restOverrides.logging,
+    enabled: restOverrides.logging?.enabled ?? envLoggingEnabled ?? defaultSignalEnabled,
   };
 
   return {

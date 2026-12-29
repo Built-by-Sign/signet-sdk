@@ -1,7 +1,14 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { MetricReader } from '@opentelemetry/sdk-metrics';
 import { configFromEnv } from '../src/config.js';
 import { buildResource } from '../src/resource.js';
+import { initFromEnv } from '../src/signet.js';
 import { createSelfSignedCertFixture, type SelfSignedCertFixture } from './helpers.js';
+
+class ManualMetricReader extends MetricReader {
+  protected async onForceFlush(): Promise<void> {}
+  protected async onShutdown(): Promise<void> {}
+}
 
 describe('configFromEnv & K8s resource attributes', () => {
   let certFixture: SelfSignedCertFixture;
@@ -103,5 +110,64 @@ describe('configFromEnv & K8s resource attributes', () => {
     expect(res.attributes['k8s.container.name']).toBe('app');
     expect(res.attributes['cloud.region']).toBe('us-east-1');
     expect(res.attributes['custom.tier']).toBe('api');
+  });
+
+  it('treats empty env vars as unset and preserves fallback chain and enabled defaults', () => {
+    const cfg = configFromEnv(
+      {
+        tracing: { enabled: undefined, sampleRatio: 0.25 },
+      },
+      {
+        OTEL_SERVICE_NAME: '   ',
+        SIGNET_SERVICE_NAME: 'fallback-svc',
+        OTEL_SERVICE_VERSION: '',
+        SIGNET_SERVICE_VERSION: '1.2.3',
+        OTEL_ENDPOINT: '   ',
+        OTEL_EXPORTER_OTLP_ENDPOINT: 'http://127.0.0.1:4318',
+        SIGNET_TRACING_ENABLED: '',
+        SIGNET_METRICS_ENABLED: '   ',
+        SIGNET_LOGGING_ENABLED: '',
+      },
+    );
+
+    expect(cfg.serviceName).toBe('fallback-svc');
+    expect(cfg.serviceVersion).toBe('1.2.3');
+    expect(cfg.otlpEndpoint).toBe('http://127.0.0.1:4318');
+    expect(cfg.tracing?.enabled).toBe(true);
+    expect(cfg.tracing?.sampleRatio).toBe(0.25);
+    expect(cfg.metrics?.enabled).toBe(true);
+    expect(cfg.logging?.enabled).toBe(true);
+  });
+
+  it('passes custom env from initFromEnv through to buildResource without leaking process.env', async () => {
+    const prevPod = process.env.POD_NAME;
+    const prevNode = process.env.NODE_NAME;
+    process.env.POD_NAME = 'global-pod';
+    process.env.NODE_NAME = 'global-node';
+
+    const reader = new ManualMetricReader();
+    const obs = initFromEnv(
+      {
+        serviceName: 'isolated-svc',
+        metrics: { enabled: true, readers: [reader] },
+      },
+      {
+        POD_NAME: 'custom-pod',
+        NODE_NAME: 'custom-node',
+      },
+    );
+
+    try {
+      const collected = await reader.collect();
+      expect(collected.resourceMetrics.resource.attributes['service.instance.id']).toBe('custom-pod');
+      expect(collected.resourceMetrics.resource.attributes['k8s.pod.name']).toBe('custom-pod');
+      expect(collected.resourceMetrics.resource.attributes['k8s.node.name']).toBe('custom-node');
+    } finally {
+      await obs.close();
+      if (prevPod === undefined) delete process.env.POD_NAME;
+      else process.env.POD_NAME = prevPod;
+      if (prevNode === undefined) delete process.env.NODE_NAME;
+      else process.env.NODE_NAME = prevNode;
+    }
   });
 });

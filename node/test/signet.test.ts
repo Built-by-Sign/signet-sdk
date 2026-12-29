@@ -258,4 +258,45 @@ describe('signet.init', () => {
     expect(logRequests[0]!.headers['authorization']).toBe('Bearer test-key');
     expect(logRequests[0]!.bytes).toBeGreaterThan(0);
   });
+
+  it('createJSONSink handles circular references, BigInt, and protects reserved log fields', () => {
+    const obs = init({
+      serviceName: 'safe-log-svc',
+      serviceVersion: '1.0.0',
+      instanceId: 'inst-1',
+    });
+    instances.push(obs);
+
+    const lines: string[] = [];
+    const logger = obs.withLogging(createJSONSink({ write: (line) => lines.push(line) }));
+
+    const circular: Record<string, unknown> = { ok: true };
+    circular.self = circular;
+    const cause = new Error('root cause');
+    const err = Object.assign(new Error('outer failure', { cause }), { code: 'E_FAIL' });
+
+    expect(() =>
+      logger.info('real message', {
+        circular,
+        amount: 9007199254740993n,
+        error: err,
+        msg: 'fake',
+        level: 'FAKE',
+        ts: '1970-01-01T00:00:00.000Z',
+        'service.name': 'hijacked',
+      }),
+    ).not.toThrow();
+
+    expect(lines).toHaveLength(1);
+    const parsed = JSON.parse(lines[0]!) as Record<string, unknown>;
+    expect(parsed['msg']).toBe('real message');
+    expect(parsed['level']).toBe('INFO');
+    expect(parsed['service.name']).toBe('safe-log-svc');
+    expect(parsed['ts']).not.toBe('1970-01-01T00:00:00.000Z');
+    expect(parsed['amount']).toBe('9007199254740993');
+    expect((parsed['circular'] as Record<string, unknown>)['self']).toBe('[Circular]');
+    const parsedErr = parsed['error'] as Record<string, unknown>;
+    expect(parsedErr['code']).toBe('E_FAIL');
+    expect((parsedErr['cause'] as Record<string, unknown>)['message']).toBe('root cause');
+  });
 });
