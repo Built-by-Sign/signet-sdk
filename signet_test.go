@@ -9,6 +9,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"log/slog"
 	"math"
@@ -17,6 +18,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -24,6 +26,9 @@ import (
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	"go.opentelemetry.io/otel/trace"
+	collectorlogs "go.opentelemetry.io/proto/otlp/collector/logs/v1"
+	logspb "go.opentelemetry.io/proto/otlp/logs/v1"
+	"google.golang.org/protobuf/proto"
 )
 
 var testTime = mustParseTime("2026-04-09T00:00:00Z")
@@ -146,6 +151,8 @@ func TestInit_ValidatesConfig(t *testing.T) {
 		{"TLS missing endpoint", Config{ServiceName: "svc", OTLPTLS: &tls.Config{}}},
 		{"tracing without endpoint", Config{ServiceName: "svc", Tracing: TracingConfig{Enabled: true}}},
 		{"metrics without endpoint or reader", Config{ServiceName: "svc", Metrics: MetricsConfig{Enabled: true}}},
+		{"logging without endpoint", Config{ServiceName: "svc", Logging: LoggingConfig{Enabled: true}}},
+		{"negative logging interval", Config{ServiceName: "svc", OTLPEndpoint: "http://localhost:4318", Logging: LoggingConfig{Enabled: true, ExportInterval: -1}}},
 		{"nil metrics reader", Config{ServiceName: "svc", Metrics: MetricsConfig{Enabled: true, Readers: []sdkmetric.Reader{nil}}}},
 		{"typed nil metrics reader", Config{ServiceName: "svc", Metrics: MetricsConfig{Enabled: true, Readers: []sdkmetric.Reader{(*sdkmetric.ManualReader)(nil)}}}},
 		{"NaN sample ratio", Config{ServiceName: "svc", OTLPEndpoint: "grpc://localhost:4317", Tracing: TracingConfig{Enabled: true, SampleRatio: floatPtr(math.NaN())}}},
@@ -483,14 +490,165 @@ func TestInitRetainsProviderResolvedConfig(t *testing.T) {
 }
 
 func TestInitDisabledSignalsSkipResolution(t *testing.T) {
-	cfg := Config{ServiceName: "disabled", Metrics: MetricsConfig{PushInterval: -1}, Tracing: TracingConfig{SampleRatio: floatPtr(math.NaN()), BatchTimeout: -1}}
+	cfg := Config{
+		ServiceName: "disabled",
+		Metrics:     MetricsConfig{PushInterval: -1},
+		Tracing:     TracingConfig{SampleRatio: floatPtr(math.NaN()), BatchTimeout: -1},
+		Logging:     LoggingConfig{ExportInterval: -1, MaxBatchSize: -1},
+	}
 	obs, err := Init(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer obs.Close()
 	got := obs.Config()
-	if obs.MeterProvider() != nil || obs.TracerProvider() != nil || got.Metrics.PushInterval != -1 || got.Tracing.BatchTimeout != -1 || !math.IsNaN(*got.Tracing.SampleRatio) {
+	if obs.MeterProvider() != nil || obs.TracerProvider() != nil || obs.LoggerProvider() != nil || got.Metrics.PushInterval != -1 || got.Tracing.BatchTimeout != -1 || got.Logging.ExportInterval != -1 || !math.IsNaN(*got.Tracing.SampleRatio) {
 		t.Fatal("disabled signals resolved")
+	}
+}
+
+func TestWithLogging_OTLPOnlyAndDualMode(t *testing.T) {
+	originalLP := otel.GetLoggerProvider()
+	t.Cleanup(func() { otel.SetLoggerProvider(originalLP) })
+
+	var (
+		mu      sync.Mutex
+		records []*logspb.LogRecord
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		var req collectorlogs.ExportLogsServiceRequest
+		if err := proto.Unmarshal(raw, &req); err == nil {
+			mu.Lock()
+			for _, rl := range req.GetResourceLogs() {
+				for _, sl := range rl.GetScopeLogs() {
+					records = append(records, sl.GetLogRecords()...)
+				}
+			}
+			mu.Unlock()
+		}
+		w.Header().Set("Content-Type", "application/x-protobuf")
+		out, _ := proto.Marshal(&collectorlogs.ExportLogsServiceResponse{})
+		_, _ = w.Write(out)
+	}))
+	defer srv.Close()
+
+	level := new(slog.LevelVar)
+	level.Set(slog.LevelInfo)
+
+	obs, err := Init(Config{
+		ServiceName:    "pay-svc",
+		ServiceVersion: "2.0.0",
+		InstanceID:     "task-9",
+		Environment:    "prod",
+		OTLPEndpoint:   srv.URL,
+		Logging: LoggingConfig{
+			Enabled:   true,
+			Level:     level,
+			AddSource: true,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = obs.Close() }()
+
+	if obs.LoggerProvider() == nil || otel.GetLoggerProvider() != obs.LoggerProvider() {
+		t.Fatal("LoggerProvider was not registered globally")
+	}
+
+	tid, _ := trace.TraceIDFromHex("0af7651916cd43dd8448eb211c80319c")
+	sid, _ := trace.SpanIDFromHex("b7ad6b7169203331")
+	ctx := trace.ContextWithSpanContext(context.Background(), trace.NewSpanContext(trace.SpanContextConfig{
+		TraceID: tid,
+		SpanID:  sid,
+	}))
+
+	// 1. OTLP-only mode: WithLogging(nil) must not panic when Logging.Enabled is true.
+	otlpOnly := slog.New(obs.WithLogging(nil))
+	otlpOnly.DebugContext(ctx, "dropped-debug")
+	otlpOnly.InfoContext(ctx, "otlp-only-msg", "amount", 99)
+
+	if err := obs.LoggerProvider().ForceFlush(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	if len(records) != 1 {
+		mu.Unlock()
+		t.Fatalf("exported records = %d, want 1", len(records))
+	}
+	first := records[0]
+	mu.Unlock()
+	if first.GetBody().GetStringValue() != "otlp-only-msg" || !bytes.Equal(first.GetTraceId(), tid[:]) || !bytes.Equal(first.GetSpanId(), sid[:]) {
+		t.Fatalf("unexpected OTLP record: body=%q trace=%x", first.GetBody().GetStringValue(), first.GetTraceId())
+	}
+
+	// 2. Dual mode: WithLogging(localHandler) fans out to stdout JSON + OTLP.
+	var localBuf bytes.Buffer
+	dual := slog.New(obs.WithLogging(slog.NewJSONHandler(&localBuf, nil)))
+	dual.WarnContext(ctx, "dual-msg", "step", "charge")
+
+	if err := obs.LoggerProvider().ForceFlush(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	count := len(records)
+	var second *logspb.LogRecord
+	if count >= 2 {
+		second = records[1]
+	}
+	mu.Unlock()
+	if count != 2 || second.GetBody().GetStringValue() != "dual-msg" {
+		t.Fatalf("dual mode did not export to OTLP: count=%d", count)
+	}
+	var localMap map[string]any
+	if err := json.Unmarshal(localBuf.Bytes(), &localMap); err != nil {
+		t.Fatal(err)
+	}
+	if localMap["msg"] != "dual-msg" || localMap["service.name"] != "pay-svc" || localMap["trace.id"] != tid.String() {
+		t.Fatalf("dual mode local JSON missing enriched fields: %v", localMap)
+	}
+}
+
+func TestCloseFlushesLoggingLast(t *testing.T) {
+	var (
+		mu    sync.Mutex
+		order []string
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.ReadAll(r.Body)
+		mu.Lock()
+		order = append(order, "logging_flushed")
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/x-protobuf")
+		out, _ := proto.Marshal(&collectorlogs.ExportLogsServiceResponse{})
+		_, _ = w.Write(out)
+	}))
+	defer srv.Close()
+
+	obs, err := Init(Config{
+		ServiceName:  "order-svc",
+		OTLPEndpoint: srv.URL,
+		Logging:      LoggingConfig{Enabled: true, ExportInterval: time.Hour},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	logger := slog.New(obs.WithLogging(nil))
+	// Append a cleanup simulating another component that logs during its own shutdown.
+	obs.cleanups = append(obs.cleanups, func(context.Context) error {
+		mu.Lock()
+		order = append(order, "other_shutdown")
+		mu.Unlock()
+		logger.Info("logged during component shutdown")
+		return nil
+	})
+	if err := obs.Close(); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(order) != 2 || order[0] != "other_shutdown" || order[1] != "logging_flushed" {
+		t.Fatalf("shutdown order = %v, want [other_shutdown logging_flushed]", order)
 	}
 }

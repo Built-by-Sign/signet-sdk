@@ -31,7 +31,7 @@ func WrapHandler(h slog.Handler, serviceName, serviceVersion, instanceID, enviro
 // traceContextHandler injects trace.id/span.id from the active span at the ROOT
 // of every record, then replays any user-applied groups/attrs on top. Injecting
 // at the root (rather than via rec.AddAttrs) keeps trace.id/span.id top-level
-// even when the logger has an open WithGroup, for node-agent parsing.
+// even when the logger has an open WithGroup, for Gateway parsing.
 type traceContextHandler struct {
 	base slog.Handler   // root handler (service fields applied), no user groups
 	goas []groupOrAttrs // user-applied WithGroup/WithAttrs, replayed after trace

@@ -1,6 +1,7 @@
 // Package signet provides unified, framework-agnostic observability initialization
-// for Go services. Metrics and traces use OTLP HTTP or gRPC. WithLogging optionally
-// enriches an application-supplied slog handler with service and trace identity.
+// for Go services. Metrics, traces, and optional direct logs use OTLP HTTP or gRPC.
+// WithLogging enriches an application-supplied slog handler with service and trace
+// identity, and bridges records to OTLP when Logging.Enabled is true.
 //
 // Quick start with a local plaintext OTLP receiver (no framework):
 // The default Compose receiver requires TLS and Bearer credentials instead;
@@ -11,6 +12,7 @@
 //	    OTLPEndpoint: "grpc://localhost:4317",
 //	    Metrics: signet.MetricsConfig{Enabled: true},
 //	    Tracing: signet.TracingConfig{Enabled: true},
+//	    Logging: signet.LoggingConfig{Enabled: true},
 //	})
 //	if err != nil {
 //	    return err
@@ -20,9 +22,9 @@
 //	logger.InfoContext(ctx, "ready")
 //
 // After Init:
-//   - WithLogging returns an enriched handler; Init leaves global loggers unchanged
+//   - WithLogging returns an enriched/OTLP-bridged handler; Init leaves global loggers unchanged
 //   - When metrics are enabled, Go runtime metrics and service heartbeat are registered
-//   - Enabled providers are installed globally for otel.Meter() / otel.Tracer()
+//   - Enabled providers are installed globally for otel.Meter() / otel.Tracer() / otel.GetLoggerProvider()
 //   - Disabled signals leave the corresponding global provider unchanged
 //
 // With Kratos framework (import "github.com/built-by-sign/signet-sdk/contrib/kratos"):
@@ -38,8 +40,8 @@
 //
 // Key notes:
 //   - ServiceName must not be empty; it sets the service.name resource attribute
-//   - Metrics and traces share endpoint and authentication settings, with separate exporters
-//   - When enabled, tracing requires OTLPEndpoint; metrics require an endpoint or explicit Readers
+//   - Metrics, traces, and logs share endpoint and authentication settings, with separate exporters
+//   - When enabled, tracing and logging require OTLPEndpoint; metrics require an endpoint or explicit Readers
 //   - Invalid configuration returns an error instead of silently disabling signals
 //   - On error, Init has already cleaned up any providers initialized so far
 //   - Push mode has no Prometheus "up" metric; use service_heartbeat_unix_seconds for liveness
@@ -63,6 +65,7 @@ import (
 
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/propagation"
+	sdklog "go.opentelemetry.io/otel/sdk/log"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 )
@@ -77,6 +80,7 @@ type Signet struct {
 
 	meterProvider  *sdkmetric.MeterProvider
 	tracerProvider *sdktrace.TracerProvider
+	loggerProvider *sdklog.LoggerProvider
 	health         *health.Handler
 
 	cleanups  []func(context.Context) error
@@ -126,6 +130,29 @@ func Init(cfg Config) (*Signet, error) {
 	res, err := buildResource(cfg)
 	if err != nil {
 		return fail(err)
+	}
+
+	// --- Logging (registered first so CloseContext flushes logs last) ---
+	if cfg.Logging.Enabled {
+		lp, resolved, err := siglogging.NewLoggerProviderWithConfig(res, siglogging.ProviderConfig{
+			OTLPEndpoint:   cfg.OTLPEndpoint,
+			OTLPHeaders:    cfg.OTLPHeaders,
+			TLS:            cfg.OTLPTLS,
+			ExportInterval: cfg.Logging.ExportInterval,
+			MaxBatchSize:   cfg.Logging.MaxBatchSize,
+			MaxQueueSize:   cfg.Logging.MaxQueueSize,
+		})
+		if err != nil {
+			return fail(err)
+		}
+		s.cfg.Logging.ExportInterval = resolved.ExportInterval
+		s.cfg.Logging.MaxBatchSize = resolved.MaxBatchSize
+		s.cfg.Logging.MaxQueueSize = resolved.MaxQueueSize
+		if s.cfg.Logging.Level == nil {
+			s.cfg.Logging.Level = slog.LevelInfo
+		}
+		s.loggerProvider = lp
+		s.cleanups = append(s.cleanups, lp.Shutdown)
 	}
 
 	// --- Metrics ---
@@ -187,12 +214,37 @@ func Init(cfg Config) (*Signet, error) {
 			propagation.Baggage{},
 		))
 	}
+	if s.loggerProvider != nil {
+		otel.SetLoggerProvider(s.loggerProvider)
+	}
 
 	return s, nil
 }
 
+// WithLogging returns an slog.Handler wired for Signet observability:
+//   - When Config.Logging.Enabled is false, h must be non-nil (panics if nil) and is
+//     wrapped with service identity and active span trace.id/span.id fields.
+//   - When Config.Logging.Enabled is true and h is nil, an OTLP-only slog.Handler
+//     backed by Signet's LoggerProvider is returned.
+//   - When Config.Logging.Enabled is true and h is non-nil, records fan out to both
+//     the enriched local handler h and the OTLP handler. Avoid combining local stdout
+//     output with external stdout log forwarders (e.g. Docker filelog) to prevent
+//     duplicate ingestion in Loki.
 func (s *Signet) WithLogging(h slog.Handler) slog.Handler {
-	return siglogging.WrapHandler(h, s.cfg.ServiceName, s.cfg.ServiceVersion, s.cfg.InstanceID, s.cfg.Environment)
+	if s.loggerProvider == nil {
+		return siglogging.WrapHandler(h, s.cfg.ServiceName, s.cfg.ServiceVersion, s.cfg.InstanceID, s.cfg.Environment)
+	}
+	otelHandler := siglogging.NewOTelHandler(s.cfg.ServiceName, siglogging.OTelHandlerOptions{
+		LoggerProvider: s.loggerProvider,
+		Version:        s.cfg.ServiceVersion,
+		Level:          s.cfg.Logging.Level,
+		AddSource:      s.cfg.Logging.AddSource,
+	})
+	if h == nil {
+		return otelHandler
+	}
+	localHandler := siglogging.WrapHandler(h, s.cfg.ServiceName, s.cfg.ServiceVersion, s.cfg.InstanceID, s.cfg.Environment)
+	return siglogging.MultiHandler(localHandler, otelHandler)
 }
 
 func validateConfig(cfg Config) error {
@@ -214,6 +266,9 @@ func validateConfig(cfg Config) error {
 	}
 	if cfg.Metrics.Enabled && cfg.OTLPEndpoint == "" && len(cfg.Metrics.Readers) == 0 {
 		return errors.New("signet: Config.OTLPEndpoint or Config.Metrics.Readers is required when metrics are enabled")
+	}
+	if cfg.Logging.Enabled && cfg.OTLPEndpoint == "" {
+		return errors.New("signet: Config.OTLPEndpoint is required when logging is enabled")
 	}
 	return nil
 }
@@ -253,6 +308,9 @@ func (s *Signet) MeterProvider() *sdkmetric.MeterProvider { return s.meterProvid
 
 // TracerProvider returns the OTel TracerProvider, or nil if tracing is disabled.
 func (s *Signet) TracerProvider() *sdktrace.TracerProvider { return s.tracerProvider }
+
+// LoggerProvider returns the OTel LoggerProvider, or nil if OTLP logging is disabled.
+func (s *Signet) LoggerProvider() *sdklog.LoggerProvider { return s.loggerProvider }
 
 // HealthHandler returns the health check handler with /healthz and /readyz.
 func (s *Signet) HealthHandler() *health.Handler { return s.health }
