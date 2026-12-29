@@ -14,6 +14,7 @@ import {
   parseEndpoint,
   resolveHeaders,
   resolveTLS,
+  withExplicitHeadersEnvIsolation,
   type TLSConfig,
 } from '../otlp/transport.js';
 
@@ -43,14 +44,16 @@ function createExporter(
   tls: TLSConfig | undefined,
 ): PushMetricExporter {
   const endpoint = parseEndpoint(cfg.otlpEndpoint);
-  if (endpoint.http) {
-    return new OTLPMetricHTTPExporter(
-      buildHTTPExporterOptions(endpoint, '/v1/metrics', cfg.otlpHeaders, tls),
+  return withExplicitHeadersEnvIsolation(cfg.otlpHeaders !== undefined, 'METRICS', () => {
+    if (endpoint.http) {
+      return new OTLPMetricHTTPExporter(
+        buildHTTPExporterOptions(endpoint, '/v1/metrics', cfg.otlpHeaders, tls),
+      );
+    }
+    return new OTLPMetricGRPCExporter(
+      buildGRPCExporterOptions(endpoint, cfg.otlpHeaders, tls),
     );
-  }
-  return new OTLPMetricGRPCExporter(
-    buildGRPCExporterOptions(endpoint, cfg.otlpHeaders, tls),
-  );
+  });
 }
 
 export function createMeterProviderWithConfig(

@@ -17,6 +17,7 @@ import {
   parseEndpoint,
   resolveHeaders,
   resolveTLS,
+  withExplicitHeadersEnvIsolation,
   type TLSConfig,
 } from '../otlp/transport.js';
 
@@ -26,6 +27,11 @@ export interface TracingProviderConfig {
   tls?: TLSConfig;
   /** undefined defaults to 1; explicit 0 disables sampling; valid range [0, 1]. */
   sampleRatio?: number;
+  /**
+   * When true, applies `sampleRatio` even when a remote `traceparent` carries
+   * the sampled flag (`-01`). Defaults to `false`.
+   */
+  ignoreRemoteParentSampling?: boolean;
   /** Batch timeout in ms; 0/undefined defaults to 5000ms. */
   batchTimeoutMs?: number;
   /** Max batch size; 0/undefined defaults to min(512, resolved maxQueueSize). */
@@ -39,20 +45,23 @@ export interface ResolvedTracingProviderConfig {
   otlpHeaders?: Record<string, string>;
   tls?: TLSConfig;
   sampleRatio: number;
+  ignoreRemoteParentSampling: boolean;
   batchTimeoutMs: number;
   maxBatchSize: number;
   maxQueueSize: number;
 }
 
-function buildSampler(ratio: number): Sampler {
+function buildSampler(ratio: number, ignoreRemoteParentSampling: boolean): Sampler {
   if (ratio === 0) {
     return new AlwaysOffSampler();
   }
   if (ratio === 1) {
     return new AlwaysOnSampler();
   }
+  const ratioSampler = new TraceIdRatioBasedSampler(ratio);
   return new ParentBasedSampler({
-    root: new TraceIdRatioBasedSampler(ratio),
+    root: ratioSampler,
+    ...(ignoreRemoteParentSampling ? { remoteParentSampled: ratioSampler } : {}),
   });
 }
 
@@ -61,14 +70,16 @@ function createExporter(
   tls: TLSConfig | undefined,
 ): SpanExporter {
   const endpoint = parseEndpoint(cfg.otlpEndpoint);
-  if (endpoint.http) {
-    return new OTLPTraceHTTPExporter(
-      buildHTTPExporterOptions(endpoint, '/v1/traces', cfg.otlpHeaders, tls),
+  return withExplicitHeadersEnvIsolation(cfg.otlpHeaders !== undefined, 'TRACES', () => {
+    if (endpoint.http) {
+      return new OTLPTraceHTTPExporter(
+        buildHTTPExporterOptions(endpoint, '/v1/traces', cfg.otlpHeaders, tls),
+      );
+    }
+    return new OTLPTraceGRPCExporter(
+      buildGRPCExporterOptions(endpoint, cfg.otlpHeaders, tls),
     );
-  }
-  return new OTLPTraceGRPCExporter(
-    buildGRPCExporterOptions(endpoint, cfg.otlpHeaders, tls),
-  );
+  });
 }
 
 export function createTracerProviderWithConfig(
@@ -79,6 +90,7 @@ export function createTracerProviderWithConfig(
   if (!Number.isFinite(sampleRatio) || sampleRatio < 0 || sampleRatio > 1) {
     throw new Error(`tracing: sampleRatio must be between 0 and 1, got ${sampleRatio}`);
   }
+  const ignoreRemoteParentSampling = Boolean(cfg.ignoreRemoteParentSampling);
 
   const batchTimeoutMs =
     cfg.batchTimeoutMs === undefined || cfg.batchTimeoutMs === 0 ? 5000 : cfg.batchTimeoutMs;
@@ -119,7 +131,7 @@ export function createTracerProviderWithConfig(
 
   const provider = new TracerProvider({
     resource,
-    sampler: buildSampler(sampleRatio),
+    sampler: buildSampler(sampleRatio, ignoreRemoteParentSampling),
     spanProcessors: [processor],
   });
 
@@ -130,6 +142,7 @@ export function createTracerProviderWithConfig(
       ...(headers !== undefined ? { otlpHeaders: headers } : {}),
       ...(transport !== undefined ? { tls: transport } : {}),
       sampleRatio,
+      ignoreRemoteParentSampling,
       batchTimeoutMs,
       maxBatchSize,
       maxQueueSize,

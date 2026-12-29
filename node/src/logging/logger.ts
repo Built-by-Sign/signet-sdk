@@ -41,6 +41,11 @@ export interface StructuredLogRecord {
 
 export interface LogSink {
   emit(record: StructuredLogRecord): void;
+  /**
+   * Optional fast-path level check so `SignetLogger` can skip attribute
+   * normalization when neither the local sink nor OTLP will consume a record.
+   */
+  isLevelEnabled?(level: LogLevel): boolean;
 }
 
 export interface SignetLogger {
@@ -71,24 +76,38 @@ export interface CreateLoggerOptions {
   bindings?: Record<string, unknown>;
 }
 
-function serializeError(err: Error, seen: WeakSet<object>): Record<string, unknown> {
+const MAX_SANITIZE_DEPTH = 16;
+
+function serializeError(
+  err: Error,
+  seen: WeakSet<object>,
+  depth: number,
+): Record<string, unknown> {
   const out: Record<string, unknown> = {
     name: err.name,
     message: err.message,
     ...(err.stack ? { stack: err.stack } : {}),
   };
-  const code = (err as { code?: unknown }).code;
-  if (typeof code === 'string' || typeof code === 'number') {
-    out.code = code;
+  try {
+    const code = (err as { code?: unknown }).code;
+    if (typeof code === 'string' || typeof code === 'number') {
+      out.code = code;
+    }
+  } catch {
+    // Ignore throwing getters on custom Error subclasses.
   }
-  const cause = (err as { cause?: unknown }).cause;
-  if (cause !== undefined) {
-    out.cause = sanitizeValue(cause, seen);
+  try {
+    const cause = (err as { cause?: unknown }).cause;
+    if (cause !== undefined) {
+      out.cause = sanitizeValue(cause, seen, depth + 1);
+    }
+  } catch {
+    out.cause = '[Unserializable]';
   }
   return out;
 }
 
-function sanitizeValue(value: unknown, seen: WeakSet<object>): unknown {
+function sanitizeValue(value: unknown, seen: WeakSet<object>, depth = 0): unknown {
   if (value === null || value === undefined) {
     return value;
   }
@@ -109,31 +128,58 @@ function sanitizeValue(value: unknown, seen: WeakSet<object>): unknown {
     return Number.isNaN(value.getTime()) ? 'Invalid Date' : value.toISOString();
   }
   if (typeof value === 'object') {
+    if (depth >= MAX_SANITIZE_DEPTH) {
+      return '[MaxDepth]';
+    }
     if (seen.has(value)) {
       return '[Circular]';
     }
     seen.add(value);
     try {
       if (value instanceof Error) {
-        return serializeError(value, seen);
+        return serializeError(value, seen, depth);
       }
       if (Array.isArray(value)) {
-        return value.map((item) => (item === undefined ? null : sanitizeValue(item, seen)));
+        return value.map((item) =>
+          item === undefined ? null : sanitizeValue(item, seen, depth + 1),
+        );
       }
-      if (typeof (value as { toJSON?: unknown }).toJSON === 'function') {
+      let toJSONFn: unknown;
+      try {
+        toJSONFn = (value as { toJSON?: unknown }).toJSON;
+      } catch {
+        return '[Unserializable]';
+      }
+      if (typeof toJSONFn === 'function') {
         try {
-          const jsonVal = (value as { toJSON(): unknown }).toJSON();
+          const jsonVal = (toJSONFn as () => unknown).call(value);
           if (jsonVal !== value) {
-            return sanitizeValue(jsonVal, seen);
+            return sanitizeValue(jsonVal, seen, depth + 1);
           }
         } catch {
           return '[Unserializable]';
         }
       }
       const out: Record<string, unknown> = {};
-      for (const [k, v] of Object.entries(value)) {
+      let keys: string[];
+      try {
+        keys = Object.keys(value);
+      } catch {
+        return '[Unserializable]';
+      }
+      for (const k of keys) {
+        if (k === '__proto__') {
+          continue;
+        }
+        let v: unknown;
+        try {
+          v = (value as Record<string, unknown>)[k];
+        } catch {
+          out[k] = '[Unserializable]';
+          continue;
+        }
         if (v !== undefined) {
-          out[k] = sanitizeValue(v, seen);
+          out[k] = sanitizeValue(v, seen, depth + 1);
         }
       }
       return out;
@@ -143,6 +189,8 @@ function sanitizeValue(value: unknown, seen: WeakSet<object>): unknown {
   }
   return String(value);
 }
+
+const PRE_SANITIZED_ATTRS = new WeakSet<Record<string, unknown>>();
 
 function safeJSONStringify(value: unknown): string {
   try {
@@ -155,9 +203,25 @@ function safeJSONStringify(value: unknown): string {
 function normalizeAttributes(attrs: Record<string, unknown>): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   const seen = new WeakSet<object>();
-  for (const [k, v] of Object.entries(attrs)) {
+  let keys: string[];
+  try {
+    keys = Object.keys(attrs);
+  } catch {
+    return out;
+  }
+  for (const k of keys) {
+    if (k === '__proto__') {
+      continue;
+    }
+    let v: unknown;
+    try {
+      v = attrs[k];
+    } catch {
+      out[k] = '[Unserializable]';
+      continue;
+    }
     if (v !== undefined) {
-      out[k] = sanitizeValue(v, seen);
+      out[k] = sanitizeValue(v, seen, 1);
     }
   }
   return out;
@@ -170,6 +234,9 @@ export function createJSONSink(options: JSONSinkOptions = {}): LogSink {
   const write = options.write ?? ((line: string) => process.stdout.write(line));
   const minLevel = options.level ?? 'info';
   return {
+    isLevelEnabled(level: LogLevel): boolean {
+      return LEVEL_RANK[level] >= LEVEL_RANK[minLevel];
+    },
     emit(record: StructuredLogRecord): void {
       if (LEVEL_RANK[record.level] < LEVEL_RANK[minLevel]) {
         return;
@@ -180,7 +247,17 @@ export function createJSONSink(options: JSONSinkOptions = {}): LogSink {
         [KEY_LEVEL]: record.level.toUpperCase(),
         [KEY_MESSAGE]: record.message,
       };
-      write(`${safeJSONStringify(payload)}\n`);
+      let serialized: string;
+      if (PRE_SANITIZED_ATTRS.has(record.attributes)) {
+        try {
+          serialized = JSON.stringify(payload);
+        } catch {
+          serialized = safeJSONStringify(payload);
+        }
+      } else {
+        serialized = safeJSONStringify(payload);
+      }
+      write(`${serialized}\n`);
     },
   };
 }
@@ -192,9 +269,17 @@ class DefaultSignetLogger implements SignetLogger {
   private readonly otelLogger: OTelLogger | undefined;
   private readonly otlpLevel: LogLevel;
   private readonly bindings: Record<string, unknown>;
+  private readonly normalizedBindings: Record<string, unknown>;
+  private readonly hasBindings: boolean;
 
-  constructor(options: CreateLoggerOptions) {
-    if (!options.sink && !options.loggerProvider) {
+  constructor(options: CreateLoggerOptions, otelLoggerOverride?: OTelLogger) {
+    const resolvedOtelLogger =
+      otelLoggerOverride ??
+      options.loggerProvider?.getLogger(
+        options.identity.serviceName,
+        options.identity.serviceVersion,
+      );
+    if (!options.sink && !resolvedOtelLogger) {
       throw new Error('signet/logging: sink is required when OTLP logging is disabled');
     }
     this.identity = options.identity;
@@ -202,10 +287,9 @@ class DefaultSignetLogger implements SignetLogger {
     this.sink = options.sink ?? null;
     this.otlpLevel = options.otlpLevel ?? 'info';
     this.bindings = options.bindings ? { ...options.bindings } : {};
-    this.otelLogger = options.loggerProvider?.getLogger(
-      options.identity.serviceName,
-      options.identity.serviceVersion,
-    );
+    this.hasBindings = Object.keys(this.bindings).length > 0;
+    this.normalizedBindings = this.hasBindings ? normalizeAttributes(this.bindings) : {};
+    this.otelLogger = resolvedOtelLogger;
   }
 
   debug(message: string, attributes?: Record<string, unknown>, ctx?: Context): void {
@@ -230,39 +314,67 @@ class DefaultSignetLogger implements SignetLogger {
     attributes?: Record<string, unknown>,
     ctx?: Context,
   ): void {
+    const sinkEnabled =
+      this.sink !== null && (this.sink.isLevelEnabled ? this.sink.isLevelEnabled(level) : true);
+    const otlpEnabled =
+      this.otelLogger !== undefined && LEVEL_RANK[level] >= LEVEL_RANK[this.otlpLevel];
+
+    if (!sinkEnabled && !otlpEnabled) {
+      return;
+    }
+
     const activeCtx = ctx ?? otelContext.active();
     const now = new Date();
-    const rawMerged = {
-      ...this.bindings,
-      ...(attributes ?? {}),
-    };
-    const rawException = rawMerged[KEY_ERROR] instanceof Error ? rawMerged[KEY_ERROR] : undefined;
-    const userAttrs = normalizeAttributes(rawMerged);
+    let rawErrorCandidate: unknown;
+    try {
+      rawErrorCandidate =
+        attributes && Object.prototype.hasOwnProperty.call(attributes, KEY_ERROR)
+          ? attributes[KEY_ERROR]
+          : this.bindings[KEY_ERROR];
+    } catch {
+      rawErrorCandidate = undefined;
+    }
+    const rawException = rawErrorCandidate instanceof Error ? rawErrorCandidate : undefined;
 
-    if (this.sink) {
+    const normalizedCallAttrs = attributes ? normalizeAttributes(attributes) : undefined;
+    const userAttrs: Record<string, unknown> = this.hasBindings
+      ? normalizedCallAttrs
+        ? { ...this.normalizedBindings, ...normalizedCallAttrs }
+        : { ...this.normalizedBindings }
+      : (normalizedCallAttrs ?? {});
+
+    if (sinkEnabled && this.sink) {
       const traceFields = getTraceLogFields(activeCtx);
       // Service and trace fields take precedence over user attributes so core correlation keys cannot be clobbered.
+      const sinkAttrs: Record<string, unknown> = {
+        ...userAttrs,
+        ...this.serviceFields,
+        ...traceFields,
+      };
+      PRE_SANITIZED_ATTRS.add(sinkAttrs);
       this.sink.emit({
         time: now,
         level,
         message,
-        attributes: {
-          ...userAttrs,
-          ...this.serviceFields,
-          ...traceFields,
-        },
+        attributes: sinkAttrs,
         context: activeCtx,
       });
     }
 
-    if (this.otelLogger && LEVEL_RANK[level] >= LEVEL_RANK[this.otlpLevel]) {
+    if (otlpEnabled && this.otelLogger) {
       const severity = LEVEL_SEVERITY[level];
+      let otlpAttrs = userAttrs;
+      if (rawException !== undefined) {
+        // Avoid duplicating the full stack trace in both `error` and OTel `exception.*` attributes.
+        otlpAttrs = { ...userAttrs };
+        delete otlpAttrs[KEY_ERROR];
+      }
       this.otelLogger.emit({
         timestamp: now,
         severityNumber: severity.severityNumber,
         severityText: severity.severityText,
         body: message,
-        attributes: userAttrs as Record<string, AnyValue>,
+        attributes: otlpAttrs as Record<string, AnyValue>,
         ...(rawException !== undefined ? { exception: rawException } : {}),
         context: activeCtx,
       });
@@ -270,15 +382,15 @@ class DefaultSignetLogger implements SignetLogger {
   }
 
   child(bindings: Record<string, unknown>): SignetLogger {
-    return new DefaultSignetLogger({
-      identity: this.identity,
-      sink: this.sink,
-      loggerProvider: this.otelLogger
-        ? { getLogger: () => this.otelLogger! }
-        : undefined,
-      otlpLevel: this.otlpLevel,
-      bindings: { ...this.bindings, ...bindings },
-    });
+    return new DefaultSignetLogger(
+      {
+        identity: this.identity,
+        sink: this.sink,
+        otlpLevel: this.otlpLevel,
+        bindings: { ...this.bindings, ...bindings },
+      },
+      this.otelLogger,
+    );
   }
 }
 

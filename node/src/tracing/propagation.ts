@@ -72,20 +72,94 @@ export function injectTraceHeaders<T extends MutableHeadersLike = Record<string,
 }
 
 export interface AxiosRequestConfigLike {
+  url?: string;
+  baseURL?: string;
   headers?: MutableHeadersLike;
+}
+
+export interface AxiosTraceInterceptorOptions {
+  /**
+   * Optional allowlist of target hostnames (exact string, case-insensitive, or RegExp)
+   * permitted to receive propagated trace/baggage headers. Relative URLs without a
+   * `baseURL` are allowed only when `shouldPropagate` permits them or no `allowedHosts`
+   * restriction is configured.
+   */
+  allowedHosts?: ReadonlyArray<string | RegExp>;
+  /**
+   * Optional predicate evaluated per outbound request. Return `false` to skip
+   * injecting trace/baggage headers (for example, on third-party external APIs).
+   */
+  shouldPropagate?: (config: AxiosRequestConfigLike) => boolean;
+}
+
+function resolveRequestHostname(config: AxiosRequestConfigLike): string | undefined {
+  const rawUrl = config.url?.trim();
+  const rawBase = config.baseURL?.trim();
+  if (!rawUrl && !rawBase) {
+    return undefined;
+  }
+  try {
+    if (rawUrl && /^https?:\/\//i.test(rawUrl)) {
+      return new URL(rawUrl).hostname.toLowerCase();
+    }
+    if (rawBase && /^https?:\/\//i.test(rawBase)) {
+      return new URL(rawUrl ?? '', rawBase).hostname.toLowerCase();
+    }
+  } catch {
+    return undefined;
+  }
+  return undefined;
+}
+
+function isAllowedHost(
+  hostname: string | undefined,
+  allowedHosts: ReadonlyArray<string | RegExp>,
+): boolean {
+  if (!hostname) {
+    return false;
+  }
+  for (const rule of allowedHosts) {
+    if (typeof rule === 'string') {
+      if (hostname === rule.toLowerCase()) {
+        return true;
+      }
+    } else {
+      if (rule.global || rule.sticky) {
+        rule.lastIndex = 0;
+      }
+      if (rule.test(hostname)) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 /**
  * Returns a zero-dependency Axios request interceptor that propagates the active
- * trace context (`traceparent`, `tracestate`, `baggage`) on outbound HTTP calls.
+ * trace context (`traceparent`, `tracestate`, and optional `baggage`) on outbound HTTP calls.
+ *
+ * Pass `allowedHosts` or `shouldPropagate` when sharing an Axios instance across
+ * internal services and third-party external APIs so trace/baggage headers are not
+ * leaked to untrusted origins.
  *
  * Usage:
- * `axiosInstance.interceptors.request.use(createAxiosTraceInterceptor())`
+ * `axiosInstance.interceptors.request.use(createAxiosTraceInterceptor({ allowedHosts: [/\.internal$/] }))`
  */
-export function createAxiosTraceInterceptor(): <T extends AxiosRequestConfigLike>(
-  config: T,
-) => T {
+export function createAxiosTraceInterceptor(
+  options: AxiosTraceInterceptorOptions = {},
+): <T extends AxiosRequestConfigLike>(config: T) => T {
+  const { allowedHosts, shouldPropagate } = options;
   return <T extends AxiosRequestConfigLike>(config: T): T => {
+    if (shouldPropagate && !shouldPropagate(config)) {
+      return config;
+    }
+    if (allowedHosts !== undefined) {
+      const hostname = resolveRequestHostname(config);
+      if (!isAllowedHost(hostname, allowedHosts)) {
+        return config;
+      }
+    }
     if (!config.headers) {
       config.headers = {};
     }

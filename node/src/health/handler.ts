@@ -13,6 +13,17 @@ export interface HealthHandlerOptions {
    * Defaults to 5000ms. A non-positive value disables the timeout.
    */
   readyTimeoutMs?: number;
+  /**
+   * Whether `/readyz` HTTP responses include raw checker `Error.message` details.
+   * Defaults to `false`, replacing failure messages with `'unhealthy'` in HTTP
+   * responses to avoid leaking internal topology or driver error details.
+   */
+  exposeErrorDetails?: boolean;
+  /**
+   * Optional callback invoked whenever a readiness checker throws or times out
+   * (useful for logging detailed errors internally without exposing them on `/readyz`).
+   */
+  onCheckError?: (name: string, error: unknown) => void;
 }
 
 export interface ReadinessResult {
@@ -22,13 +33,19 @@ export interface ReadinessResult {
 }
 
 const DEFAULT_READY_TIMEOUT_MS = 5000;
+const REDACTED_CHECK_FAILURE = 'unhealthy';
 
 export class HealthHandler {
   private readonly checkers = new Map<string, HealthChecker>();
   private readonly readyTimeoutMs: number;
+  private readonly exposeErrorDetails: boolean;
+  private readonly onCheckError?: (name: string, error: unknown) => void;
+  private inFlightReady?: Promise<ReadinessResult>;
 
   constructor(options: HealthHandlerOptions = {}) {
     this.readyTimeoutMs = options.readyTimeoutMs ?? DEFAULT_READY_TIMEOUT_MS;
+    this.exposeErrorDetails = options.exposeErrorDetails ?? false;
+    this.onCheckError = options.onCheckError;
   }
 
   /** Registers (or replaces) a named readiness checker. */
@@ -83,18 +100,18 @@ export class HealthHandler {
       const results = await Promise.all(
         snapshot.map(async ([name, checker]): Promise<[string, string, boolean]> => {
           if (signal.aborted) {
-            return [
-              name,
+            const reason =
               signal.reason instanceof Error
-                ? signal.reason.message
-                : String(signal.reason ?? 'aborted'),
-              false,
-            ];
+                ? signal.reason
+                : new Error(String(signal.reason ?? 'aborted'));
+            this.notifyCheckError(name, reason);
+            return [name, reason.message, false];
           }
           try {
             await runCheckerWithAbort(checker, signal);
             return [name, 'ok', true];
           } catch (err) {
+            this.notifyCheckError(name, err);
             return [name, err instanceof Error ? err.message : String(err), false];
           }
         }),
@@ -118,6 +135,29 @@ export class HealthHandler {
     };
   }
 
+  private notifyCheckError(name: string, err: unknown): void {
+    if (!this.onCheckError) {
+      return;
+    }
+    try {
+      this.onCheckError(name, err);
+    } catch {
+      // Never let error reporting break health probe evaluation.
+    }
+  }
+
+  private runSharedReadyCheck(): Promise<ReadinessResult> {
+    if (!this.inFlightReady) {
+      const pending = this.checkReady().finally(() => {
+        if (this.inFlightReady === pending) {
+          this.inFlightReady = undefined;
+        }
+      });
+      this.inFlightReady = pending;
+    }
+    return this.inFlightReady;
+  }
+
   /** Node `http` request listener for `/healthz`. */
   liveHandler(): (req: IncomingMessage, res: ServerResponse) => void {
     return (_req, res) => {
@@ -128,7 +168,11 @@ export class HealthHandler {
     };
   }
 
-  /** Node `http` request listener for `/readyz`. */
+  /**
+   * Node `http` request listener for `/readyz`.
+   * Coalesces concurrent in-flight readiness probes to prevent dependency amplification
+   * and redacts raw error messages unless `exposeErrorDetails: true` is set.
+   */
   readyHandler(): (req: IncomingMessage, res: ServerResponse) => Promise<void> {
     return async (_req, res) => {
       const controller = new AbortController();
@@ -139,17 +183,56 @@ export class HealthHandler {
       };
       res.once('close', onClose);
       try {
-        const result = await this.checkReady(controller.signal);
+        const result = await awaitWithAbort(this.runSharedReadyCheck(), controller.signal);
         if (res.writableEnded) {
           return;
         }
+        const body = this.exposeErrorDetails ? result.checks : redactReadinessChecks(result.checks);
         res.statusCode = result.statusCode;
         res.setHeader('Content-Type', 'application/json');
-        res.end(JSON.stringify(result.checks));
+        res.end(JSON.stringify(body));
+      } catch {
+        // Request was aborted before response completed.
       } finally {
         res.off('close', onClose);
       }
     };
+  }
+}
+
+function redactReadinessChecks(checks: Record<string, string>): Record<string, string> {
+  const redacted: Record<string, string> = {};
+  for (const [name, status] of Object.entries(checks)) {
+    redacted[name] = status === 'ok' ? 'ok' : REDACTED_CHECK_FAILURE;
+  }
+  return redacted;
+}
+
+async function awaitWithAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) {
+    throw signal.reason instanceof Error
+      ? signal.reason
+      : new Error(String(signal.reason ?? 'aborted'));
+  }
+
+  let onAbort: (() => void) | undefined;
+  const abortPromise = new Promise<never>((_resolve, reject) => {
+    onAbort = () => {
+      reject(
+        signal.reason instanceof Error
+          ? signal.reason
+          : new Error(String(signal.reason ?? 'aborted')),
+      );
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+
+  try {
+    return await Promise.race([promise, abortPromise]);
+  } finally {
+    if (onAbort) {
+      signal.removeEventListener('abort', onAbort);
+    }
   }
 }
 

@@ -111,22 +111,14 @@ function shallowCopyConfig(cfg: ResolvedSignetConfig): ResolvedSignetConfig {
   };
 }
 
-let contextManagerInstalled = false;
-
 function ensureContextManager(force = false): void {
-  if (contextManagerInstalled && !force) {
-    return;
-  }
   if (force) {
     otelContext.disable();
-    contextManagerInstalled = false;
   }
   const manager = new AsyncLocalStorageContextManager();
   manager.enable();
-  // Returns false if the application already installed a custom context manager.
-  if (otelContext.setGlobalContextManager(manager)) {
-    contextManagerInstalled = true;
-  } else {
+  // Returns false if a global context manager is already installed.
+  if (!otelContext.setGlobalContextManager(manager)) {
     manager.disable();
   }
 }
@@ -247,7 +239,7 @@ export class Signet {
 function initWithEnv(input: SignetConfig, env?: NodeJS.ProcessEnv): Signet {
   const headers = resolveHeaders(input.otlpHeaders);
   const clonedTls = input.otlpTls ? cloneTLSConfig(input.otlpTls) : undefined;
-  const instanceId = input.instanceId || hostname();
+  const instanceId = input.instanceId?.trim() || hostname();
 
   const cfg: ResolvedSignetConfig = {
     serviceName: input.serviceName,
@@ -349,6 +341,7 @@ function initWithEnv(input: SignetConfig, env?: NodeJS.ProcessEnv): Signet {
         otlpHeaders: cfg.otlpHeaders,
         tls: cfg.otlpTls,
         sampleRatio: cfg.tracing.sampleRatio,
+        ignoreRemoteParentSampling: cfg.tracing.ignoreRemoteParentSampling,
         batchTimeoutMs: cfg.tracing.batchTimeoutMs,
         maxBatchSize: cfg.tracing.maxBatchSize,
         maxQueueSize: cfg.tracing.maxQueueSize,
@@ -357,6 +350,8 @@ function initWithEnv(input: SignetConfig, env?: NodeJS.ProcessEnv): Signet {
         ...cfg.tracing,
         enabled: true,
         sampleRatio: resolved.sampleRatio,
+        ignoreRemoteParentSampling: resolved.ignoreRemoteParentSampling,
+        propagateBaggage: Boolean(cfg.tracing.propagateBaggage),
         batchTimeoutMs: resolved.batchTimeoutMs,
         maxBatchSize: resolved.maxBatchSize,
         maxQueueSize: resolved.maxQueueSize,
@@ -376,9 +371,11 @@ function initWithEnv(input: SignetConfig, env?: NodeJS.ProcessEnv): Signet {
       otelTrace.setGlobalTracerProvider(tracerProvider);
       otelPropagation.disable();
       otelPropagation.setGlobalPropagator(
-        new CompositePropagator({
-          propagators: [new W3CTraceContextPropagator(), new W3CBaggagePropagator()],
-        }),
+        cfg.tracing.propagateBaggage
+          ? new CompositePropagator({
+              propagators: [new W3CTraceContextPropagator(), new W3CBaggagePropagator()],
+            })
+          : new W3CTraceContextPropagator(),
       );
     }
     if (loggerProvider) {

@@ -250,6 +250,108 @@ describe('contrib/express & propagation', () => {
       healthCalled = true;
     });
     expect(healthCalled).toBe(true);
+
+    // Absolute-form proxy URI (including uppercase scheme) and hash should also match ignorePaths
+    let absHealthCalled = false;
+    middleware(
+      { method: 'GET', originalUrl: 'HTTP://example.internal/healthz?probe=1' },
+      new FakeResponse(),
+      () => {
+        absHealthCalled = true;
+      },
+    );
+    expect(absHealthCalled).toBe(true);
     expect(spanExporter.getFinishedSpans()).toHaveLength(0);
+  });
+
+  it('strips incoming baggage by default and supports trustIncomingTraceContext / allowedHosts filtering', () => {
+    const middleware = createExpressMiddleware({
+      tracer: tracerProvider.getTracer('test-svc'),
+      meter: meterProvider.getMeter('test-svc'),
+    });
+
+    const parentTraceId = '0af7651916cd43dd8448eb211c80319c';
+    const parentSpanId = 'b7ad6b7169203331';
+    const req: ExpressRequestLike = {
+      method: 'GET',
+      originalUrl: '/api/items',
+      headers: {
+        traceparent: `00-${parentTraceId}-${parentSpanId}-01`,
+        baggage: 'tenant=attacker,role=admin',
+      },
+    };
+    const res = new FakeResponse();
+
+    let internalHeaders: Record<string, string> = {};
+    let externalHeaders: Record<string, string> = {};
+
+    middleware(req, res, () => {
+      const interceptor = createAxiosTraceInterceptor({
+        allowedHosts: ['api.internal', /\.svc\.local$/],
+      });
+      const internalCfg = interceptor({
+        url: 'https://api.internal/v1/charge',
+        headers: {} as Record<string, string>,
+      });
+      const externalCfg = interceptor({
+        url: 'https://api.thirdparty.example/webhook',
+        headers: {} as Record<string, string>,
+      });
+      internalHeaders = internalCfg.headers as Record<string, string>;
+      externalHeaders = externalCfg.headers as Record<string, string>;
+      res.finish(200);
+    });
+
+    // Trace context propagated to allowed internal host, but untrusted inbound baggage was stripped
+    expect(internalHeaders.traceparent).toContain(parentTraceId);
+    expect(internalHeaders.baggage).toBeUndefined();
+    // Third-party host receives neither traceparent nor baggage
+    expect(externalHeaders.traceparent).toBeUndefined();
+    expect(externalHeaders.baggage).toBeUndefined();
+
+    // When trustIncomingTraceContext is false, incoming traceparent is ignored
+    const edgeMiddleware = createExpressMiddleware({
+      tracer: tracerProvider.getTracer('test-svc'),
+      meter: meterProvider.getMeter('test-svc'),
+      trustIncomingTraceContext: false,
+    });
+    const edgeRes = new FakeResponse();
+    edgeMiddleware(req, edgeRes, () => {
+      edgeRes.finish(200);
+    });
+    const spans = spanExporter.getFinishedSpans();
+    expect(spans).toHaveLength(2);
+    expect(spans[1]!.spanContext().traceId).not.toBe(parentTraceId);
+  });
+
+  it('normalizes non-standard HTTP methods to _OTHER to prevent metric cardinality explosion', async () => {
+    const middleware = createExpressMiddleware({
+      tracer: tracerProvider.getTracer('test-svc'),
+      meter: meterProvider.getMeter('test-svc'),
+    });
+
+    const req: ExpressRequestLike = {
+      method: 'FOOBAR_SCAN',
+      originalUrl: '/api/test',
+      headers: {},
+    };
+    const res = new FakeResponse();
+
+    middleware(req, res, () => {
+      req.route = { path: '/api/test' };
+      res.finish(405);
+    });
+
+    const spans = spanExporter.getFinishedSpans();
+    expect(spans).toHaveLength(1);
+    expect(spans[0]!.name).toBe('_OTHER /api/test');
+    expect(spans[0]!.attributes['http.request.method']).toBe('_OTHER');
+    expect(spans[0]!.attributes['http.request.method_original']).toBe('FOOBAR_SCAN');
+
+    const collected = await metricReader.collect();
+    const duration = collected.resourceMetrics.scopeMetrics
+      .flatMap((sm) => sm.metrics)
+      .find((m) => m.descriptor.name === 'http.server.request.duration');
+    expect(duration?.dataPoints[0]?.attributes['http.request.method']).toBe('_OTHER');
   });
 });

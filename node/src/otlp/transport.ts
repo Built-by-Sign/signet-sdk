@@ -12,8 +12,14 @@ export interface TLSConfig {
   ca: Buffer | string;
   cert?: Buffer | string;
   key?: Buffer | string;
+  /**
+   * Custom TLS SNI / servername override. Supported for `https://` endpoints only;
+   * `grpcs://` rejects `servername` because OTel's gRPC exporter does not expose
+   * channel options (`grpc.ssl_target_name_override`).
+   */
   servername?: string;
   rejectUnauthorized?: boolean;
+  /** Minimum TLS protocol version. Defaults to `'TLSv1.2'`. */
   minVersion?: SecureContextOptions['minVersion'];
 }
 
@@ -125,13 +131,19 @@ function toBuffer(value: Buffer | string): Buffer {
   return Buffer.isBuffer(value) ? Buffer.from(value) : Buffer.from(value, 'utf8');
 }
 
-function validatePEMCertificate(ca: Buffer | string): void {
+function validatePEMCertificate(
+  ca: Buffer | string,
+  minVersion?: SecureContextOptions['minVersion'],
+): void {
   const text = Buffer.isBuffer(ca) ? ca.toString('utf8') : ca;
   if (!text.includes('-----BEGIN CERTIFICATE-----')) {
     throw new Error('signet: OTLP TLS ca must contain at least one CA certificate');
   }
   try {
-    createSecureContext({ ca });
+    createSecureContext({
+      ca,
+      minVersion: minVersion ?? 'TLSv1.2',
+    });
   } catch {
     throw new Error('signet: OTLP TLS ca contains no valid certificates');
   }
@@ -157,6 +169,12 @@ export function resolveTLS(endpoint: string | undefined, cfg: TLSConfig | undefi
     throw new Error('signet: TLS endpoint requires an OTLP TLS config');
   }
 
+  if (!parsed.http && cfg.servername !== undefined && cfg.servername !== '') {
+    throw new Error(
+      'signet: OTLP TLS servername is not supported for gRPC endpoints; use https:// or connect via the certificate hostname',
+    );
+  }
+
   const hasCert = cfg.cert !== undefined && cfg.cert.length > 0;
   const hasKey = cfg.key !== undefined && cfg.key.length > 0;
   if (hasCert !== hasKey) {
@@ -167,10 +185,15 @@ export function resolveTLS(endpoint: string | undefined, cfg: TLSConfig | undefi
     throw new Error('signet: OTLP TLS ca must contain at least one CA certificate');
   }
 
-  validatePEMCertificate(cfg.ca);
+  validatePEMCertificate(cfg.ca, cfg.minVersion);
   if (hasCert && hasKey) {
     try {
-      createSecureContext({ ca: cfg.ca, cert: cfg.cert, key: cfg.key });
+      createSecureContext({
+        ca: cfg.ca,
+        cert: cfg.cert,
+        key: cfg.key,
+        minVersion: cfg.minVersion ?? 'TLSv1.2',
+      });
     } catch {
       throw new Error('signet: invalid OTLP TLS client certificate or key');
     }
@@ -181,8 +204,10 @@ export function resolveTLS(endpoint: string | undefined, cfg: TLSConfig | undefi
 
 /**
  * Validates and copies explicit headers, normalizing names to lowercase for HTTP and gRPC.
- * - `undefined` inherits exporter environment settings.
- * - `{}` explicitly clears headers.
+ * - `undefined` inherits exporter environment headers (`OTEL_EXPORTER_OTLP_HEADERS` /
+ *   `OTEL_EXPORTER_OTLP_<SIGNAL>_HEADERS`).
+ * - An explicit object (including `{}`) replaces exporter environment headers so ambient
+ *   credentials cannot leak to another collector.
  * Credentials are never included in validation errors.
  */
 export function resolveHeaders(
@@ -270,6 +295,47 @@ export function buildHTTPExporterOptions(
   return opts;
 }
 
+export type OTLPSignalEnvName = 'TRACES' | 'METRICS' | 'LOGS';
+
+/**
+ * Temporarily suppresses `OTEL_EXPORTER_OTLP_HEADERS` and
+ * `OTEL_EXPORTER_OTLP_<SIGNAL>_HEADERS` during synchronous OTel exporter
+ * construction when explicit `otlpHeaders` (including `{}`) are provided.
+ *
+ * OTel's JS exporters read those env vars synchronously inside their constructor
+ * and merge them under user headers; suppressing them during construction ensures
+ * explicit headers (and `{}`) replace ambient environment headers identically to
+ * the Go SDK instead of leaking unrelated env credentials.
+ */
+export function withExplicitHeadersEnvIsolation<T>(
+  hasExplicitHeaders: boolean,
+  signal: OTLPSignalEnvName,
+  factory: () => T,
+): T {
+  if (!hasExplicitHeaders) {
+    return factory();
+  }
+  const envKeys = ['OTEL_EXPORTER_OTLP_HEADERS', `OTEL_EXPORTER_OTLP_${signal}_HEADERS`];
+  const saved: Array<[string, string | undefined]> = [];
+  for (const key of envKeys) {
+    if (Object.prototype.hasOwnProperty.call(process.env, key)) {
+      saved.push([key, process.env[key]]);
+      delete process.env[key];
+    }
+  }
+  try {
+    return factory();
+  } finally {
+    for (const [key, value] of saved) {
+      if (value === undefined) {
+        delete process.env[key];
+      } else {
+        process.env[key] = value;
+      }
+    }
+  }
+}
+
 export function buildGRPCExporterOptions(
   endpoint: Endpoint,
   headers: Record<string, string> | undefined,
@@ -284,10 +350,19 @@ export function buildGRPCExporterOptions(
   if (tls === undefined) {
     channelCredentials = credentials.createInsecure();
   } else {
-    channelCredentials = credentials.createSsl(
-      toBuffer(tls.ca),
-      tls.key !== undefined ? toBuffer(tls.key) : null,
-      tls.cert !== undefined ? toBuffer(tls.cert) : null,
+    if (tls.servername !== undefined && tls.servername !== '') {
+      throw new Error(
+        'signet: OTLP TLS servername is not supported for gRPC endpoints; use https:// or connect via the certificate hostname',
+      );
+    }
+    const secureContext = createSecureContext({
+      ca: toBuffer(tls.ca),
+      minVersion: tls.minVersion ?? 'TLSv1.2',
+      ...(tls.cert !== undefined ? { cert: toBuffer(tls.cert) } : {}),
+      ...(tls.key !== undefined ? { key: toBuffer(tls.key) } : {}),
+    });
+    channelCredentials = credentials.createFromSecureContext(
+      secureContext,
       tls.rejectUnauthorized === false ? { rejectUnauthorized: false } : undefined,
     );
   }

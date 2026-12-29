@@ -18,6 +18,7 @@ export {
   type IncomingHeadersLike,
   type MutableHeadersLike,
   type AxiosRequestConfigLike,
+  type AxiosTraceInterceptorOptions,
   extractTraceContext,
   injectTraceHeaders,
   createAxiosTraceInterceptor,

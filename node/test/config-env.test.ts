@@ -139,6 +139,40 @@ describe('configFromEnv & K8s resource attributes', () => {
     expect(cfg.logging?.enabled).toBe(true);
   });
 
+  it('does not overwrite env settings when overrides contain explicit undefined fields', () => {
+    const cfg = configFromEnv(
+      {
+        serviceName: 'override-undefined-svc',
+        metrics: { pushIntervalMs: undefined },
+        tracing: { sampleRatio: undefined },
+        logging: { level: undefined },
+      },
+      {
+        OTEL_ENDPOINT: 'http://127.0.0.1:4318',
+        SIGNET_METRICS_PUSH_INTERVAL_MS: '7500',
+        SIGNET_TRACING_SAMPLE_RATIO: '0.25',
+        SIGNET_LOGGING_LEVEL: 'warn',
+      },
+    );
+
+    expect(cfg.metrics?.pushIntervalMs).toBe(7500);
+    expect(cfg.tracing?.sampleRatio).toBe(0.25);
+    expect(cfg.logging?.level).toBe('warn');
+  });
+
+  it('rejects client TLS env vars when CA certificate env var is missing', () => {
+    expect(() =>
+      configFromEnv(
+        { serviceName: 'mtls-missing-ca' },
+        {
+          OTEL_ENDPOINT: 'grpcs://collector.internal:4317',
+          OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE: certFixture.certFile,
+          OTEL_EXPORTER_OTLP_CLIENT_KEY: certFixture.keyFile,
+        },
+      ),
+    ).toThrow(/OTEL_EXPORTER_OTLP_CERTIFICATE/);
+  });
+
   it('passes custom env from initFromEnv through to buildResource without leaking process.env', async () => {
     const prevPod = process.env.POD_NAME;
     const prevNode = process.env.NODE_NAME;

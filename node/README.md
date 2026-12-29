@@ -6,7 +6,7 @@ and health checks to Node.js / TypeScript services.
 
 ## Requirements
 
-- Node.js 20+
+- Node.js 22.15+
 - pnpm 10+ (for development in this repository)
 
 ## Quick start

@@ -11,6 +11,7 @@ export {
 } from './setup.js';
 export { recordAppError, ATTR_APP_ERROR_CODE, type RecordAppErrorOptions } from '../../observable/span.js';
 export {
+  type AxiosTraceInterceptorOptions,
   extractTraceContext,
   injectTraceHeaders,
   createAxiosTraceInterceptor,

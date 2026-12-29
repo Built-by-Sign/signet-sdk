@@ -130,4 +130,28 @@ describe('contrib/nestjs', () => {
 
     result.disposeSignals();
   });
+
+  it('setupNestApp avoids enabling Nest shutdown hooks by default when registerShutdownSignals is true', () => {
+    const obs = init({ serviceName: 'nest-signals-svc' });
+    instances.push(obs);
+
+    let shutdownHooksEnabled = false;
+    const fakeApp: NestExpressAppLike = {
+      use() {},
+      useLogger() {},
+      enableShutdownHooks() {
+        shutdownHooksEnabled = true;
+      },
+    };
+
+    const result = setupNestApp(fakeApp, obs, {
+      logSink: false,
+      registerShutdownSignals: true,
+    });
+    try {
+      expect(shutdownHooksEnabled).toBe(false);
+    } finally {
+      result.disposeSignals();
+    }
+  });
 });

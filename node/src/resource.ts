@@ -15,7 +15,7 @@ const ATTR_K8S_NODE_NAME = 'k8s.node.name';
 const ATTR_K8S_CONTAINER_NAME = 'k8s.container.name';
 
 function parseOtelResourceAttributes(raw: string | undefined): Record<string, string> {
-  const out: Record<string, string> = {};
+  const out: Record<string, string> = Object.create(null);
   if (!raw) {
     return out;
   }
@@ -30,7 +30,7 @@ function parseOtelResourceAttributes(raw: string | undefined): Record<string, st
     }
     const key = trimmed.slice(0, eq).trim();
     const rawVal = trimmed.slice(eq + 1).trim();
-    if (!key) {
+    if (!key || key === '__proto__' || key === 'constructor' || key === 'prototype') {
       continue;
     }
     try {
@@ -96,7 +96,7 @@ export function buildResource(
     }
   }
 
-  const instanceId = cfg.instanceId || hostname();
+  const instanceId = cfg.instanceId?.trim() || hostname();
   attrs[ATTR_SERVICE_NAME] = cfg.serviceName;
   attrs[ATTR_SERVICE_INSTANCE_ID] = instanceId;
   attrs[ATTR_PROCESS_PID] = process.pid;

@@ -19,5 +19,5 @@ export default defineConfig({
   clean: true,
   splitting: true,
   treeshake: true,
-  target: 'node20',
+  target: 'node22',
 });

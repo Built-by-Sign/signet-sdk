@@ -10,6 +10,7 @@ import {
   type Signet,
   type SignetConfig,
 } from '../src/index.js';
+import { createLogger } from '../src/logging/logger.js';
 
 class ManualMetricReader extends MetricReader {
   shutdownCalls = 0;
@@ -298,5 +299,195 @@ describe('signet.init', () => {
     const parsedErr = parsed['error'] as Record<string, unknown>;
     expect(parsedErr['code']).toBe('E_FAIL');
     expect((parsedErr['cause'] as Record<string, unknown>)['message']).toBe('root cause');
+  });
+
+  it('skips attribute serialization when log level is below both sink and OTLP thresholds, and deduplicates OTLP exception stack', () => {
+    let getterCalls = 0;
+    const expensivePayload = {
+      get secret() {
+        getterCalls++;
+        return 'computed';
+      },
+    };
+
+    const emittedOtlp: Array<{
+      attributes?: Record<string, unknown>;
+      exception?: unknown;
+    }> = [];
+
+    const lines: string[] = [];
+    const obs = init({
+      serviceName: 'perf-log-svc',
+      serviceVersion: '1.0.0',
+      instanceId: 'inst-2',
+    });
+    instances.push(obs);
+
+    const sink = createJSONSink({ level: 'info', write: (line) => lines.push(line) });
+    const logger = obs.withLogging(sink);
+    logger.debug('dropped debug message', expensivePayload);
+    expect(getterCalls).toBe(0);
+    expect(lines).toHaveLength(0);
+
+    // Verify OTLP emit passes exception separately without duplicating `error` object in attributes
+    const directLogger = createLogger({
+      identity: { serviceName: 'perf-log-svc', instanceId: 'inst-2' },
+      sink,
+      loggerProvider: {
+        getLogger: () => ({
+          enabled: () => true,
+          emit: (record) => {
+            emittedOtlp.push({
+              attributes: record.attributes as Record<string, unknown> | undefined,
+              exception: record.exception,
+            });
+          },
+        }),
+      },
+      otlpLevel: 'info',
+    });
+
+    const boom = new Error('boom');
+    directLogger.error('op failed', { error: boom, op: 'charge' });
+
+    expect(lines).toHaveLength(1);
+    const localRecord = JSON.parse(lines[0]!) as Record<string, unknown>;
+    expect((localRecord['error'] as Record<string, unknown>)['message']).toBe('boom');
+    expect(emittedOtlp).toHaveLength(1);
+    expect(emittedOtlp[0]!.exception).toBe(boom);
+    expect(emittedOtlp[0]!.attributes?.['error']).toBeUndefined();
+    expect(emittedOtlp[0]!.attributes?.['op']).toBe('charge');
+  });
+
+  it('bounds log attribute recursion depth and catches throwing getters without aborting callers', () => {
+    const obs = init({
+      serviceName: 'resilient-log-svc',
+      instanceId: 'inst-3',
+    });
+    instances.push(obs);
+
+    const lines: string[] = [];
+    const logger = obs.withLogging(createJSONSink({ write: (line) => lines.push(line) }));
+
+    let deep: Record<string, unknown> = { leaf: 'ok' };
+    for (let i = 0; i < 64; i++) {
+      deep = { nested: deep };
+    }
+    const hostile = {
+      ok: 1,
+      get boom() {
+        throw new Error('getter exploded');
+      },
+    };
+
+    expect(() => logger.info('resilient', { deep, hostile })).not.toThrow();
+    expect(lines).toHaveLength(1);
+    const parsed = JSON.parse(lines[0]!) as Record<string, unknown>;
+    expect((parsed['hostile'] as Record<string, unknown>)['ok']).toBe(1);
+    expect((parsed['hostile'] as Record<string, unknown>)['boom']).toBe('[Unserializable]');
+    expect(lines[0]).toContain('[MaxDepth]');
+  });
+
+  it('replaces OTEL_EXPORTER_OTLP_HEADERS when otlpHeaders is explicitly set (including {})', async () => {
+    const stub = await startStubOTLPServer();
+    servers.push(stub.server);
+
+    const prevGlobal = process.env.OTEL_EXPORTER_OTLP_HEADERS;
+    const prevLogs = process.env.OTEL_EXPORTER_OTLP_LOGS_HEADERS;
+    process.env.OTEL_EXPORTER_OTLP_HEADERS = 'Authorization=Bearer%20env-secret,X-Env-Leak=1';
+    process.env.OTEL_EXPORTER_OTLP_LOGS_HEADERS = 'X-Signal-Leak=1';
+
+    try {
+      const clearedObs = init({
+        serviceName: 'cleared-headers-svc',
+        otlpEndpoint: stub.url,
+        otlpHeaders: {},
+        logging: { enabled: true },
+      });
+      instances.push(clearedObs);
+      clearedObs.withLogging().info('cleared-check');
+      await clearedObs.loggerProvider()!.forceFlush();
+
+      const explicitObs = init({
+        serviceName: 'explicit-headers-svc',
+        otlpEndpoint: stub.url,
+        otlpHeaders: { Authorization: 'Bearer explicit-token' },
+        logging: { enabled: true },
+      });
+      instances.push(explicitObs);
+      explicitObs.withLogging().info('explicit-check');
+      await explicitObs.loggerProvider()!.forceFlush();
+
+      // Environment variables must remain restored after init
+      expect(process.env.OTEL_EXPORTER_OTLP_HEADERS).toBe(
+        'Authorization=Bearer%20env-secret,X-Env-Leak=1',
+      );
+      expect(process.env.OTEL_EXPORTER_OTLP_LOGS_HEADERS).toBe('X-Signal-Leak=1');
+
+      const logRequests = stub.requests.filter((r) => r.path === '/v1/logs');
+      expect(logRequests.length).toBeGreaterThanOrEqual(2);
+
+      expect(logRequests[0]!.headers['authorization']).toBeUndefined();
+      expect(logRequests[0]!.headers['x-env-leak']).toBeUndefined();
+      expect(logRequests[0]!.headers['x-signal-leak']).toBeUndefined();
+
+      expect(logRequests[1]!.headers['authorization']).toBe('Bearer explicit-token');
+      expect(logRequests[1]!.headers['x-env-leak']).toBeUndefined();
+      expect(logRequests[1]!.headers['x-signal-leak']).toBeUndefined();
+    } finally {
+      if (prevGlobal === undefined) delete process.env.OTEL_EXPORTER_OTLP_HEADERS;
+      else process.env.OTEL_EXPORTER_OTLP_HEADERS = prevGlobal;
+      if (prevLogs === undefined) delete process.env.OTEL_EXPORTER_OTLP_LOGS_HEADERS;
+      else process.env.OTEL_EXPORTER_OTLP_LOGS_HEADERS = prevLogs;
+    }
+  });
+
+  it('defaults global propagator to tracecontext-only and supports ignoreRemoteParentSampling', async () => {
+    const stub = await startStubOTLPServer();
+    servers.push(stub.server);
+
+    const obs = init({
+      serviceName: 'sampling-guard-svc',
+      otlpEndpoint: stub.url,
+      tracing: {
+        enabled: true,
+        sampleRatio: 0.0001,
+        ignoreRemoteParentSampling: true,
+      },
+    });
+    instances.push(obs);
+
+    expect(obs.config().tracing.ignoreRemoteParentSampling).toBe(true);
+    expect(obs.config().tracing.propagateBaggage).toBe(false);
+
+    // Default global propagator must not extract untrusted baggage
+    const { extractTraceContext } = await import('../src/tracing/propagation.js');
+    const { propagation } = await import('@opentelemetry/api');
+    const extracted = extractTraceContext({
+      traceparent: '00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01',
+      baggage: 'tenant=evil',
+    });
+    expect(propagation.getBaggage(extracted)).toBeUndefined();
+
+    // With sampleRatio=0.0001 and ignoreRemoteParentSampling=true, remote sampled parents with
+    // high-accumulation trace IDs must not be forced into sampling.
+    const tracer = obs.tracerProvider()!.getTracer('sampling-guard-svc');
+    let sampledCount = 0;
+    for (let i = 0; i < 50; i++) {
+      const suffix = (i + 1).toString(16).padStart(8, '0');
+      const traceId = `ffffffff0000000000000000${suffix}`;
+      const remoteCtx = trace.setSpanContext(otelContext.active(), {
+        traceId,
+        spanId: 'b7ad6b7169203331',
+        traceFlags: 1,
+        isRemote: true,
+      });
+      const span = tracer.startSpan('remote-op', undefined, remoteCtx);
+      if (span.isRecording()) {
+        sampledCount++;
+      }
+      span.end();
+    }
+    expect(sampledCount).toBe(0);
   });
 });

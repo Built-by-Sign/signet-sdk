@@ -24,4 +24,15 @@ describe('resource', () => {
     expect(typeof resource.attributes['service.instance.id']).toBe('string');
     expect((resource.attributes['service.instance.id'] as string).length).toBeGreaterThan(0);
   });
+
+  it('ignores prototype-polluting keys in OTEL_RESOURCE_ATTRIBUTES', () => {
+    const resource = buildResource(
+      { serviceName: 'test-svc' },
+      { OTEL_RESOURCE_ATTRIBUTES: '__proto__=polluted,constructor=bad,prototype=bad,cloud.region=ap-sg' },
+    );
+    expect(resource.attributes['cloud.region']).toBe('ap-sg');
+    expect(Object.prototype.hasOwnProperty.call(resource.attributes, '__proto__')).toBe(false);
+    expect(Object.prototype.hasOwnProperty.call(resource.attributes, 'constructor')).toBe(false);
+    expect(Object.prototype.hasOwnProperty.call(resource.attributes, 'prototype')).toBe(false);
+  });
 });

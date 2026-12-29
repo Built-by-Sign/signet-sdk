@@ -12,6 +12,7 @@ import {
   parseEndpoint,
   resolveHeaders,
   resolveTLS,
+  withExplicitHeadersEnvIsolation,
   type TLSConfig,
 } from '../otlp/transport.js';
 
@@ -41,14 +42,16 @@ function createExporter(
   tls: TLSConfig | undefined,
 ): LogRecordExporter {
   const endpoint = parseEndpoint(cfg.otlpEndpoint);
-  if (endpoint.http) {
-    return new OTLPLogHTTPExporter(
-      buildHTTPExporterOptions(endpoint, '/v1/logs', cfg.otlpHeaders, tls),
+  return withExplicitHeadersEnvIsolation(cfg.otlpHeaders !== undefined, 'LOGS', () => {
+    if (endpoint.http) {
+      return new OTLPLogHTTPExporter(
+        buildHTTPExporterOptions(endpoint, '/v1/logs', cfg.otlpHeaders, tls),
+      );
+    }
+    return new OTLPLogGRPCExporter(
+      buildGRPCExporterOptions(endpoint, cfg.otlpHeaders, tls),
     );
-  }
-  return new OTLPLogGRPCExporter(
-    buildGRPCExporterOptions(endpoint, cfg.otlpHeaders, tls),
-  );
+  });
 }
 
 export function createLoggerProviderWithConfig(

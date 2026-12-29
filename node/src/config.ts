@@ -25,6 +25,20 @@ export interface TracingConfig {
   enabled?: boolean;
   /** undefined defaults to 1; explicit 0 disables sampling; valid range [0, 1]. */
   sampleRatio?: number;
+  /**
+   * When true, remote incoming `traceparent` sampled flags (`-01`) are not blindly
+   * honored; instead `sampleRatio` is also applied to remote sampled parents.
+   * Recommended for public-facing services to prevent external callers from
+   * forcing 100% trace sampling. Defaults to `false`.
+   */
+  ignoreRemoteParentSampling?: boolean;
+  /**
+   * Whether to include `W3CBaggagePropagator` in the global OTel propagator
+   * alongside `W3CTraceContextPropagator`. Defaults to `false` to prevent
+   * untrusted inbound `baggage` headers from flowing across service boundaries
+   * or leaking internal baggage to third-party outbound HTTP calls.
+   */
+  propagateBaggage?: boolean;
   /** Batch export interval in milliseconds; 0/undefined defaults to 5000ms. */
   batchTimeoutMs?: number;
   /** Max spans per batch; 0/undefined defaults to min(512, resolved maxQueueSize). */
@@ -61,7 +75,13 @@ export interface SignetConfig {
   otlpEndpoint?: string;
   /** Required for TLS schemes, with non-empty CA; optional client cert/key for mTLS. */
   otlpTls?: TLSConfig;
-  /** undefined inherits exporter environment headers; {} explicitly clears them. */
+  /**
+   * Explicit OTLP headers.
+   * - `undefined` inherits exporter environment headers (`OTEL_EXPORTER_OTLP_HEADERS` /
+   *   `OTEL_EXPORTER_OTLP_<SIGNAL>_HEADERS`).
+   * - An explicit object (including `{}`) replaces exporter environment headers so ambient
+   *   credentials cannot leak to another collector.
+   */
   otlpHeaders?: Record<string, string>;
 
   /**
@@ -177,6 +197,19 @@ export interface ConfigFromEnvOverrides extends Partial<SignetConfig> {
    * signal-specific env flags (`SIGNET_*_ENABLED`) are unset. Defaults to `true`.
    */
   defaultEnabledWhenEndpointSet?: boolean;
+}
+
+function omitUndefined<T extends object>(obj: T | undefined): Partial<T> {
+  if (!obj) {
+    return {};
+  }
+  const out: Partial<T> = {};
+  for (const [k, v] of Object.entries(obj)) {
+    if (v !== undefined) {
+      (out as Record<string, unknown>)[k] = v;
+    }
+  }
+  return out;
 }
 
 function firstNonEmpty(...values: Array<string | undefined>): string | undefined {
@@ -303,6 +336,10 @@ export function configFromEnv(
         ...(certFile ? { certFile } : {}),
         ...(keyFile ? { keyFile } : {}),
       });
+    } else if (certFile || keyFile) {
+      throw new Error(
+        'signet: OTEL_EXPORTER_OTLP_CERTIFICATE is required when client TLS credentials are set',
+      );
     }
   }
 
@@ -332,7 +369,7 @@ export function configFromEnv(
 
   const metrics: MetricsConfig = {
     ...(envPushIntervalMs !== undefined ? { pushIntervalMs: envPushIntervalMs } : {}),
-    ...restOverrides.metrics,
+    ...omitUndefined(restOverrides.metrics),
     enabled:
       restOverrides.metrics?.enabled ??
       envMetricsEnabled ??
@@ -341,13 +378,13 @@ export function configFromEnv(
 
   const tracing: TracingConfig = {
     ...(envSampleRatio !== undefined ? { sampleRatio: envSampleRatio } : {}),
-    ...restOverrides.tracing,
+    ...omitUndefined(restOverrides.tracing),
     enabled: restOverrides.tracing?.enabled ?? envTracingEnabled ?? defaultSignalEnabled,
   };
 
   const logging: LoggingConfig = {
     ...(envLogLevel !== undefined ? { level: envLogLevel } : {}),
-    ...restOverrides.logging,
+    ...omitUndefined(restOverrides.logging),
     enabled: restOverrides.logging?.enabled ?? envLoggingEnabled ?? defaultSignalEnabled,
   };
 

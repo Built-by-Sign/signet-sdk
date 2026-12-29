@@ -51,14 +51,63 @@ describe('health', () => {
     expect(await readyRes.json()).toEqual({ db: 'ok', cache: 'ok' });
 
     health.register('db', async () => {
-      throw new Error('connection refused');
+      throw new Error('connection refused 10.0.0.5:5432');
     });
     const degradedRes = await fetch(`${baseUrl}/readyz`);
     expect(degradedRes.status).toBe(503);
     expect(await degradedRes.json()).toEqual({
+      db: 'unhealthy',
+      cache: 'ok',
+    });
+  });
+
+  it('exposes raw error details only when exposeErrorDetails is true and reports via onCheckError', async () => {
+    const reported: Array<{ name: string; message: string }> = [];
+    const health = createHealthHandler({
+      exposeErrorDetails: true,
+      onCheckError: (name, err) => {
+        reported.push({
+          name,
+          message: err instanceof Error ? err.message : String(err),
+        });
+      },
+    });
+    health.register('db', async () => {
+      throw new Error('connection refused');
+    });
+    health.register('cache', () => {});
+
+    const { server, baseUrl } = await startServer(health);
+    servers.push(server);
+
+    const res = await fetch(`${baseUrl}/readyz`);
+    expect(res.status).toBe(503);
+    expect(await res.json()).toEqual({
       db: 'connection refused',
       cache: 'ok',
     });
+    expect(reported).toEqual([{ name: 'db', message: 'connection refused' }]);
+  });
+
+  it('coalesces concurrent /readyz requests into a single in-flight probe', async () => {
+    let probeCalls = 0;
+    const health = createHealthHandler();
+    health.register('db', async () => {
+      probeCalls++;
+      await new Promise((resolve) => setTimeout(resolve, 40));
+    });
+
+    const { server, baseUrl } = await startServer(health);
+    servers.push(server);
+
+    const responses = await Promise.all(
+      Array.from({ length: 10 }, () => fetch(`${baseUrl}/readyz`)),
+    );
+    for (const res of responses) {
+      expect(res.status).toBe(200);
+      expect(await res.json()).toEqual({ db: 'ok' });
+    }
+    expect(probeCalls).toBe(1);
   });
 
   it('enforces readyTimeoutMs when a checker hangs', async () => {

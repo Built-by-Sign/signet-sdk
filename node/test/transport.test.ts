@@ -1,5 +1,10 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { parseEndpoint, resolveHeaders, resolveTLS } from '../src/otlp/transport.js';
+import {
+  buildGRPCExporterOptions,
+  parseEndpoint,
+  resolveHeaders,
+  resolveTLS,
+} from '../src/otlp/transport.js';
 import { tlsConfigFromFiles } from '../src/config.js';
 import { createSelfSignedCertFixture, type SelfSignedCertFixture } from './helpers.js';
 
@@ -122,11 +127,33 @@ describe('otlp/transport', () => {
         key: Buffer.from(certFixture.keyPem),
         servername: 'collector.internal',
       };
-      const cloned = resolveTLS('grpcs://localhost:4317', input);
+      const cloned = resolveTLS('https://localhost:4318', input);
       expect(cloned).toBeDefined();
       expect(cloned).not.toBe(input);
       expect(cloned?.ca).not.toBe(input.ca);
       expect(cloned?.servername).toBe('collector.internal');
+
+      // gRPC rejects servername (SNI override is unsupported by OTel gRPC exporter)
+      expect(() => resolveTLS('grpcs://localhost:4317', input)).toThrow(/servername/);
+
+      // gRPC supports minVersion via createFromSecureContext
+      const grpcTls = resolveTLS('grpcs://localhost:4317', {
+        ca: Buffer.from(certFixture.certPem),
+        cert: Buffer.from(certFixture.certPem),
+        key: Buffer.from(certFixture.keyPem),
+        minVersion: 'TLSv1.3',
+      });
+      expect(grpcTls?.minVersion).toBe('TLSv1.3');
+      const grpcOpts = buildGRPCExporterOptions(
+        parseEndpoint('grpcs://localhost:4317'),
+        { authorization: 'Bearer tok' },
+        grpcTls,
+      );
+      expect(grpcOpts.credentials._isSecure()).toBe(true);
+      expect(grpcOpts.metadata?.get('authorization')).toEqual(['Bearer tok']);
+      expect(() =>
+        buildGRPCExporterOptions(parseEndpoint('grpcs://localhost:4317'), undefined, input),
+      ).toThrow(/servername/);
     });
 
     it('loads server CA and optional mTLS cert/key from files', () => {

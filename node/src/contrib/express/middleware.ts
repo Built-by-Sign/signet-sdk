@@ -1,6 +1,7 @@
 import {
   context as otelContext,
   metrics as otelMetrics,
+  propagation as otelPropagation,
   SpanKind,
   SpanStatusCode,
   trace as otelTrace,
@@ -65,21 +66,70 @@ export interface ExpressMiddlewareOptions {
    * Whether to record `http.server.request.duration` histogram metric. Defaults to `true`.
    */
   recordMetrics?: boolean;
+  /**
+   * Whether to extract incoming W3C `traceparent` / `tracestate` headers as the
+   * parent context for inbound requests. Set to `false` on untrusted public edge
+   * services if you do not want external callers to choose trace IDs or parent spans.
+   * Defaults to `true`.
+   */
+  trustIncomingTraceContext?: boolean;
+  /**
+   * Whether to retain W3C `baggage` extracted from incoming HTTP headers (when the
+   * global propagator includes `W3CBaggagePropagator`). Defaults to `false` so
+   * untrusted clients cannot inject arbitrary baggage into downstream calls.
+   */
+  trustIncomingBaggage?: boolean;
 }
 
 const DEFAULT_IGNORE_PATHS: ReadonlyArray<string> = ['/healthz', '/readyz'];
 
+const STANDARD_HTTP_METHODS = new Set([
+  'GET',
+  'HEAD',
+  'POST',
+  'PUT',
+  'DELETE',
+  'CONNECT',
+  'OPTIONS',
+  'TRACE',
+  'PATCH',
+  'QUERY',
+]);
+
 const HTTP_DURATION_BUCKETS = [
   0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 0.75, 1, 2.5, 5, 7.5, 10,
 ];
+
+function normalizeHttpMethod(rawMethod: string | undefined): {
+  method: string;
+  original?: string;
+} {
+  const upper = (rawMethod ?? 'GET').trim().toUpperCase();
+  if (!upper) {
+    return { method: 'GET' };
+  }
+  if (STANDARD_HTTP_METHODS.has(upper)) {
+    return { method: upper };
+  }
+  return { method: '_OTHER', original: rawMethod };
+}
 
 function extractPathname(rawUrl: string | undefined): string {
   if (!rawUrl) {
     return '/';
   }
   const q = rawUrl.indexOf('?');
-  const path = q === -1 ? rawUrl : rawUrl.slice(0, q);
-  return path || '/';
+  const withoutQuery = q === -1 ? rawUrl : rawUrl.slice(0, q);
+  if (/^https?:\/\//i.test(withoutQuery)) {
+    try {
+      return new URL(withoutQuery).pathname || '/';
+    } catch {
+      return withoutQuery || '/';
+    }
+  }
+  const hash = withoutQuery.indexOf('#');
+  const clean = hash === -1 ? withoutQuery : withoutQuery.slice(0, hash);
+  return clean || '/';
 }
 
 function normalizeRoutePart(part: string | RegExp | Array<string | RegExp> | undefined): string | undefined {
@@ -170,6 +220,8 @@ export function createExpressMiddleware(
   const ignorePaths = options.ignorePaths ?? DEFAULT_IGNORE_PATHS;
   const resolveRoute = options.resolveRoute ?? resolveExpressRoute;
   const recordMetrics = options.recordMetrics ?? true;
+  const trustIncomingTraceContext = options.trustIncomingTraceContext ?? true;
+  const trustIncomingBaggage = options.trustIncomingBaggage ?? false;
 
   let durationHistogram: Histogram | undefined;
   let lastMeter: Meter | undefined;
@@ -200,9 +252,14 @@ export function createExpressMiddleware(
       return;
     }
 
-    const method = (req.method ?? 'GET').toUpperCase();
+    const { method, original: originalMethod } = normalizeHttpMethod(req.method);
     const tracer = options.tracer ?? otelTrace.getTracer(scopeName);
-    const parentCtx = extractTraceContext(req.headers);
+    let parentCtx = trustIncomingTraceContext
+      ? extractTraceContext(req.headers)
+      : otelContext.active();
+    if (!trustIncomingBaggage) {
+      parentCtx = otelPropagation.deleteBaggage(parentCtx);
+    }
 
     const span = tracer.startSpan(
       method,
@@ -210,6 +267,9 @@ export function createExpressMiddleware(
         kind: SpanKind.SERVER,
         attributes: {
           'http.request.method': method,
+          ...(originalMethod !== undefined
+            ? { 'http.request.method_original': originalMethod }
+            : {}),
           'url.path': pathname,
           ...(req.protocol ? { 'url.scheme': req.protocol } : {}),
         },
@@ -245,6 +305,10 @@ export function createExpressMiddleware(
         span.setAttribute('http.response.status_code', statusCode);
       }
 
+      if (abortedWithoutResponse) {
+        span.setAttribute('http.request.aborted', true);
+      }
+
       if (err !== undefined && err !== null) {
         const error = err instanceof Error ? err : new Error(String(err));
         span.recordException(error);
@@ -256,8 +320,6 @@ export function createExpressMiddleware(
             message: `HTTP ${statusCode}`,
           });
         }
-      } else if (abortedWithoutResponse) {
-        span.setAttribute('http.request.aborted', true);
       }
 
       const histogram = getDurationHistogram();
