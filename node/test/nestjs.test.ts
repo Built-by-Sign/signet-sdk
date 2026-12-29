@@ -5,6 +5,7 @@ import { createJSONSink, init, type Signet } from '../src/index.js';
 import {
   createNestLogger,
   setupNestApp,
+  withSignet,
   type NestExpressAppLike,
   type NestLoggerService,
 } from '../src/contrib/nestjs/index.js';
@@ -153,5 +154,79 @@ describe('contrib/nestjs', () => {
     } finally {
       result.disposeSignals();
     }
+  });
+
+  it('withSignet initializes Signet before createApp, wires setupNestApp, and mounts readinessChecks', async () => {
+    const order: string[] = [];
+    const mountedPaths: string[] = [];
+    const lines: string[] = [];
+
+    const fakeApp: NestExpressAppLike & { tag: string } = {
+      tag: 'typed-app',
+      use(...args: unknown[]) {
+        if (typeof args[0] === 'string') {
+          mountedPaths.push(args[0]);
+        }
+      },
+      useLogger() {
+        order.push('useLogger');
+      },
+    };
+
+    const result = await withSignet(
+      (obs) => {
+        order.push(`createApp:${obs.config().serviceName}`);
+        return fakeApp;
+      },
+      {
+        serviceName: 'one-call-svc',
+        serviceVersion: '1.2.3',
+        environment: 'staging',
+        env: {},
+        logSink: createJSONSink({ write: (l) => lines.push(l) }),
+        registerShutdownSignals: false,
+        readinessChecks: {
+          db: async () => {},
+        },
+      },
+    );
+    instances.push(result.obs);
+
+    expect(result.app.tag).toBe('typed-app');
+    expect(result.obs.config().serviceName).toBe('one-call-svc');
+    expect(result.obs.config().serviceVersion).toBe('1.2.3');
+    expect(result.obs.config().environment).toBe('staging');
+    expect(order).toEqual(['createApp:one-call-svc', 'useLogger']);
+    expect(mountedPaths).toEqual(['/healthz', '/readyz']);
+
+    const ready = await result.obs.healthHandler().checkReady();
+    expect(ready).toEqual({ ok: true, statusCode: 200, checks: { db: 'ok' } });
+
+    result.logger?.info('booted via withSignet');
+    expect(lines).toHaveLength(1);
+    expect(JSON.parse(lines[0]!)['service.name']).toBe('one-call-svc');
+
+    result.disposeSignals();
+  });
+
+  it('withSignet cleans up Signet if createApp rejects', async () => {
+    let createdObs: Signet | undefined;
+    await expect(
+      withSignet(
+        async (obs) => {
+          createdObs = obs;
+          throw new Error('module init failed');
+        },
+        {
+          serviceName: 'failing-svc',
+          env: {},
+          registerShutdownSignals: false,
+        },
+      ),
+    ).rejects.toThrow('module init failed');
+
+    expect(createdObs).toBeDefined();
+    // Calling close again after internal cleanup must be a safe no-op
+    await expect(createdObs!.close()).resolves.toBeUndefined();
   });
 });

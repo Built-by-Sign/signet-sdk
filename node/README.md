@@ -33,40 +33,33 @@ await obs.close();
 Zero runtime dependencies on `@nestjs/*` or `express` (compatible with Nest 9–12 and Express 4–5):
 
 ```ts
-// src/main.ts — call initFromEnv BEFORE NestFactory.create
-import { initFromEnv } from '@built-by-sign/signet-sdk';
-import {
-  createAxiosTraceInterceptor,
-  recordAppError,
-  setupNestApp,
-} from '@built-by-sign/signet-sdk/contrib/nestjs';
+// src/main.ts — single import + single call; initializes Signet BEFORE NestFactory.create
+import { withSignet } from '@built-by-sign/signet-sdk/contrib/nestjs';
 import { NestFactory } from '@nestjs/core';
 import { AppModule } from './app.module';
 
-const obs = initFromEnv({
-  serviceName: 'my-nest-service',
-  serviceVersion: '1.0.0',
-});
-
 async function bootstrap() {
-  const app = await NestFactory.create(AppModule, { bufferLogs: true });
-  setupNestApp(app, obs);
+  const { app } = await withSignet(
+    () => NestFactory.create(AppModule, { bufferLogs: true }),
+    {
+      serviceName: 'my-nest-service',
+      serviceVersion: '1.0.0',
+      mountHealthRoutes: true,
+    },
+  );
 
-  // Optional: propagate W3C trace context on outbound Axios calls
-  // axios.interceptors.request.use(createAxiosTraceInterceptor());
-
-  // Inside exception filters, tag business error codes on the active span:
-  // recordAppError('ORDER_NOT_FOUND', exception);
-
+  app.setGlobalPrefix('api');
   await app.listen(3000, '0.0.0.0');
 }
 bootstrap();
 ```
 
+If you need manual control over initialization order, call `initFromEnv()` before `NestFactory.create()` and wire the app with `setupNestApp(app, obs)` afterward.
+
 > If the service also initializes `@sentry/nestjs` v9+, disable Sentry's own
 > OpenTelemetry setup (`skipOpenTelemetrySetup: true`) and initialize Signet
-> first (or pass `forceContextManager: true`) so both SDKs do not fight over
-> global OpenTelemetry providers.
+> first (or pass `signet: { forceContextManager: true }`) so both SDKs do not
+> fight over global OpenTelemetry providers.
 
 ### Explicit configuration
 
@@ -98,7 +91,7 @@ const obs = init({
 - `@built-by-sign/signet-sdk/health` — `HealthHandler`, `createHealthHandler`
 - `@built-by-sign/signet-sdk/observable` — `createOp`, `withSpan`, `endSpan`, `recordAppError`
 - `@built-by-sign/signet-sdk/contrib/express` — zero-dep Express 4/5 `SPAN_KIND_SERVER` middleware (`createExpressMiddleware`, `resolveExpressRoute`)
-- `@built-by-sign/signet-sdk/contrib/nestjs` — zero-dep NestJS `LoggerService` adapter (`createNestLogger`) & one-call `setupNestApp`
+- `@built-by-sign/signet-sdk/contrib/nestjs` — zero-dep NestJS `LoggerService` adapter (`createNestLogger`), `setupNestApp`, and single-call `withSignet` bootstrap helper
 
 ## Development
 

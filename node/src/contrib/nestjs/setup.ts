@@ -1,6 +1,8 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import type { ConfigFromEnvOverrides } from '../../config.js';
+import type { HealthChecker } from '../../health/handler.js';
 import { createJSONSink, type JSONSinkOptions, type LogSink, type SignetLogger } from '../../logging/logger.js';
-import type { Signet } from '../../signet.js';
+import { initFromEnv, type Signet } from '../../signet.js';
 import {
   createExpressMiddleware,
   type ExpressMiddleware,
@@ -195,4 +197,103 @@ export function setupNestApp(
     middleware,
     disposeSignals,
   };
+}
+
+export interface WithSignetOptions extends SetupNestAppOptions {
+  /**
+   * Additional Signet / OpenTelemetry configuration overrides passed to `initFromEnv()`.
+   * Common fields (`serviceName`, `serviceVersion`, `environment`, `namespace`) can
+   * also be set directly at the top level of `WithSignetOptions`.
+   */
+  signet?: ConfigFromEnvOverrides;
+  /** Shorthand for `signet.serviceName`. Falls back to `OTEL_SERVICE_NAME` / `SIGNET_SERVICE_NAME`. */
+  serviceName?: string;
+  /** Shorthand for `signet.serviceVersion`. Falls back to `OTEL_SERVICE_VERSION` / `SIGNET_SERVICE_VERSION`. */
+  serviceVersion?: string;
+  /** Shorthand for `signet.environment`. Falls back to `OTEL_ENVIRONMENT` / `APP_ENV` / `NODE_ENV`. */
+  environment?: string;
+  /** Shorthand for `signet.namespace`. Falls back to `K8S_NAMESPACE_NAME` / `POD_NAMESPACE`. */
+  namespace?: string;
+  /** Custom environment map passed to `initFromEnv()` (defaults to `process.env`). */
+  env?: NodeJS.ProcessEnv;
+  /**
+   * Named readiness checkers registered on `obs.healthHandler()`.
+   * When provided and non-empty, `mountHealthRoutes` defaults to `true` unless
+   * explicitly set to `false`.
+   */
+  readinessChecks?: Record<string, HealthChecker>;
+}
+
+export interface WithSignetResult<TApp extends NestExpressAppLike> extends NestSignetSetupResult {
+  app: TApp;
+  obs: Signet;
+}
+
+/**
+ * Single-call NestJS + Signet bootstrap wrapper:
+ * 1. Calls `initFromEnv()` BEFORE `createApp()` so global OTel providers and context
+ *    propagation are active during NestJS module construction (`onModuleInit`).
+ * 2. Awaits `createApp(obs)` (typically `() => NestFactory.create(AppModule, { bufferLogs: true })`).
+ * 3. Registers any `readinessChecks` and wires logging, Express tracing/metrics,
+ *    optional `/healthz` + `/readyz` routes, and graceful shutdown via `setupNestApp()`.
+ * 4. Cleans up Signet providers automatically if `createApp()` or setup throws.
+ */
+export async function withSignet<TApp extends NestExpressAppLike>(
+  createApp: (obs: Signet) => TApp | Promise<TApp>,
+  options: WithSignetOptions = {},
+): Promise<WithSignetResult<TApp>> {
+  const {
+    signet,
+    serviceName,
+    serviceVersion,
+    environment,
+    namespace,
+    env,
+    readinessChecks,
+    mountHealthRoutes,
+    ...setupOptions
+  } = options;
+
+  const signetOverrides: ConfigFromEnvOverrides = {
+    ...signet,
+    ...(serviceName !== undefined ? { serviceName } : {}),
+    ...(serviceVersion !== undefined ? { serviceVersion } : {}),
+    ...(environment !== undefined ? { environment } : {}),
+    ...(namespace !== undefined ? { namespace } : {}),
+  };
+
+  const obs = initFromEnv(signetOverrides, env);
+
+  try {
+    const app = await createApp(obs);
+
+    const checkEntries = readinessChecks ? Object.entries(readinessChecks) : [];
+    if (checkEntries.length > 0) {
+      const health = obs.healthHandler();
+      for (const [name, checker] of checkEntries) {
+        health.register(name, checker);
+      }
+    }
+
+    const resolvedMountHealthRoutes =
+      mountHealthRoutes !== undefined ? mountHealthRoutes : checkEntries.length > 0;
+
+    const setup = setupNestApp(app, obs, {
+      ...setupOptions,
+      mountHealthRoutes: resolvedMountHealthRoutes,
+    });
+
+    return {
+      app,
+      obs,
+      ...setup,
+    };
+  } catch (err) {
+    try {
+      await obs.close();
+    } catch {
+      // Preserve the original bootstrap error.
+    }
+    throw err;
+  }
 }
