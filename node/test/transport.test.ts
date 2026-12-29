@@ -1,0 +1,154 @@
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { parseEndpoint, resolveHeaders, resolveTLS } from '../src/otlp/transport.js';
+import { tlsConfigFromFiles } from '../src/config.js';
+import { createSelfSignedCertFixture, type SelfSignedCertFixture } from './helpers.js';
+
+describe('otlp/transport', () => {
+  let certFixture: SelfSignedCertFixture;
+
+  beforeAll(() => {
+    certFixture = createSelfSignedCertFixture();
+  });
+
+  afterAll(() => {
+    certFixture.cleanup();
+  });
+
+  describe('parseEndpoint', () => {
+    it('parses grpc, grpcs, http, and https endpoints', () => {
+      expect(parseEndpoint('grpc://localhost:4317')).toEqual({
+        host: 'localhost:4317',
+        basePath: '',
+        http: false,
+        secure: false,
+      });
+      expect(parseEndpoint('grpcs://collector.internal:4317/')).toEqual({
+        host: 'collector.internal:4317',
+        basePath: '',
+        http: false,
+        secure: true,
+      });
+      expect(parseEndpoint('http://127.0.0.1:4318/otlp/')).toEqual({
+        host: '127.0.0.1:4318',
+        basePath: '/otlp',
+        http: true,
+        secure: false,
+      });
+      expect(parseEndpoint('https://otel.example.com/ingest')).toEqual({
+        host: 'otel.example.com',
+        basePath: '/ingest',
+        http: true,
+        secure: true,
+      });
+    });
+
+    it('rejects invalid schemes, paths on gRPC, credentials, query, fragment, and bad ports', () => {
+      const invalid = [
+        '',
+        'localhost:4317',
+        'ftp://localhost:4317',
+        'grpc://localhost:4317/v1/traces',
+        'grpcs://user:pass@localhost:4317',
+        'http://localhost:4318?foo=bar',
+        'http://localhost:4318#frag',
+        'http://localhost:',
+        'http://localhost:0',
+        'http://localhost:70000',
+        'http://',
+      ];
+      for (const raw of invalid) {
+        expect(() => parseEndpoint(raw), `expected "${raw}" to fail`).toThrow();
+      }
+    });
+  });
+
+  describe('resolveHeaders', () => {
+    it('preserves undefined and allows explicit empty map', () => {
+      expect(resolveHeaders(undefined)).toBeUndefined();
+      expect(resolveHeaders({})).toEqual({});
+    });
+
+    it('normalizes header names to lowercase and copies values', () => {
+      const input = { Authorization: 'Bearer tok-123', 'X-Tenant_Id.1': 'acme' };
+      const resolved = resolveHeaders(input);
+      expect(resolved).toEqual({
+        authorization: 'Bearer tok-123',
+        'x-tenant_id.1': 'acme',
+      });
+      input.Authorization = 'mutated';
+      expect(resolved?.authorization).toBe('Bearer tok-123');
+    });
+
+    it('rejects invalid names, case-insensitive duplicates, and non-printable values without leaking secrets', () => {
+      expect(() => resolveHeaders({ '': 'v' })).toThrow();
+      expect(() => resolveHeaders({ 'bad header': 'v' })).toThrow();
+      expect(() =>
+        resolveHeaders({ Authorization: 'Bearer a', authorization: 'Bearer b' }),
+      ).toThrow();
+
+      const secret = 'Bearer super-secret\r\nInjected: 1';
+      let errMessage = '';
+      try {
+        resolveHeaders({ Authorization: secret });
+      } catch (err) {
+        errMessage = err instanceof Error ? err.message : String(err);
+      }
+      expect(errMessage).toContain('printable ASCII');
+      expect(errMessage).not.toContain('super-secret');
+    });
+  });
+
+  describe('resolveTLS & tlsConfigFromFiles', () => {
+    it('rejects TLS without endpoint or with plaintext scheme', () => {
+      expect(() => resolveTLS(undefined, { ca: certFixture.certPem })).toThrow();
+      expect(() =>
+        resolveTLS('grpc://localhost:4317', { ca: certFixture.certPem }),
+      ).toThrow();
+      expect(() =>
+        resolveTLS('http://localhost:4318', { ca: certFixture.certPem }),
+      ).toThrow();
+    });
+
+    it('requires valid CA for secure schemes and clones config', () => {
+      expect(() => resolveTLS('grpcs://localhost:4317', undefined)).toThrow();
+      expect(() => resolveTLS('https://localhost:4318', { ca: '' })).toThrow();
+      expect(() =>
+        resolveTLS('https://localhost:4318', { ca: certFixture.keyPem }),
+      ).toThrow();
+
+      const input = {
+        ca: Buffer.from(certFixture.certPem),
+        cert: Buffer.from(certFixture.certPem),
+        key: Buffer.from(certFixture.keyPem),
+        servername: 'collector.internal',
+      };
+      const cloned = resolveTLS('grpcs://localhost:4317', input);
+      expect(cloned).toBeDefined();
+      expect(cloned).not.toBe(input);
+      expect(cloned?.ca).not.toBe(input.ca);
+      expect(cloned?.servername).toBe('collector.internal');
+    });
+
+    it('loads server CA and optional mTLS cert/key from files', () => {
+      const serverTls = tlsConfigFromFiles(certFixture.certFile);
+      expect(serverTls.ca).toBeInstanceOf(Buffer);
+      expect(serverTls.cert).toBeUndefined();
+      expect(serverTls.key).toBeUndefined();
+
+      const mtls = tlsConfigFromFiles({
+        caFile: certFixture.certFile,
+        certFile: certFixture.certFile,
+        keyFile: certFixture.keyFile,
+      });
+      expect(mtls.ca).toBeInstanceOf(Buffer);
+      expect(mtls.cert).toBeInstanceOf(Buffer);
+      expect(mtls.key).toBeInstanceOf(Buffer);
+
+      expect(() => tlsConfigFromFiles('')).toThrow();
+      expect(() => tlsConfigFromFiles(certFixture.certFile, certFixture.certFile)).toThrow();
+      expect(() => tlsConfigFromFiles(certFixture.certFile, '', certFixture.keyFile)).toThrow();
+      expect(() => tlsConfigFromFiles(certFixture.keyFile)).toThrow();
+      expect(() => tlsConfigFromFiles(`${certFixture.certFile}.missing`)).toThrow();
+    });
+  });
+});
