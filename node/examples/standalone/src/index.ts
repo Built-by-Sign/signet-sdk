@@ -1,12 +1,13 @@
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
-import { hostname } from 'node:os';
-import { metrics, trace } from '@opentelemetry/api';
 import {
   createJSONSink,
-  createOp,
-  init,
-  tlsConfigFromFiles,
+  initFromEnv,
+  recordAppError,
 } from '@built-by-sign/signet-sdk';
+import {
+  createExpressMiddleware,
+  type ExpressRequestLike,
+} from '@built-by-sign/signet-sdk/contrib/express';
 
 const SERVICE_NAME = 'node-standalone-demo';
 const SERVICE_VERSION = '0.1.0';
@@ -26,38 +27,21 @@ function boundedDelay(raw: string | null): number {
 }
 
 async function main(): Promise<void> {
-  const endpoint = process.env.OTEL_ENDPOINT || 'grpcs://localhost:4317';
-  const isSecure = endpoint.startsWith('https://') || endpoint.startsWith('grpcs://');
-  const token = process.env.SIGNET_OTLP_API_KEY;
-  const caFile = process.env.OTEL_EXPORTER_OTLP_CERTIFICATE;
-
-  if (isSecure && !caFile) {
-    throw new Error('OTEL_EXPORTER_OTLP_CERTIFICATE is required for TLS endpoints');
-  }
-
-  const obs = init({
+  const obs = initFromEnv({
     serviceName: process.env.OTEL_SERVICE_NAME || SERVICE_NAME,
     serviceVersion: SERVICE_VERSION,
-    instanceId: hostname(),
     environment: process.env.OTEL_ENVIRONMENT || 'staging',
-    otlpEndpoint: endpoint,
-    ...(isSecure && caFile ? { otlpTls: tlsConfigFromFiles({ caFile }) } : {}),
-    ...(token ? { otlpHeaders: { Authorization: `Bearer ${token}` } } : {}),
-    metrics: { enabled: true, pushIntervalMs: 1000 },
-    tracing: { enabled: true, batchTimeoutMs: 500 },
-    logging: { enabled: process.env.SIGNET_OTLP_LOGGING !== 'false' },
+    metrics: { pushIntervalMs: 1000 },
+    tracing: { batchTimeoutMs: 500 },
   });
 
   const logger = obs.withLogging(createJSONSink({ level: 'info' }));
   const health = obs.healthHandler();
   health.register('self', () => {});
 
-  const httpOp = createOp(
-    metrics.getMeter(SERVICE_NAME, SERVICE_VERSION),
-    trace.getTracer(SERVICE_NAME, SERVICE_VERSION),
-    'demo_request',
-    { metricLabels: ['route'] },
-  );
+  const httpMiddleware = createExpressMiddleware({
+    scopeName: obs.config().serviceName,
+  });
 
   const server = createServer((req: IncomingMessage, res: ServerResponse) => {
     const url = new URL(req.url ?? '/', 'http://localhost');
@@ -71,37 +55,46 @@ async function main(): Promise<void> {
       return;
     }
 
-    void httpOp
-      .observe(`HTTP ${req.method ?? 'GET'} ${url.pathname}`, { route: url.pathname }, async () => {
+    const expressReq = req as IncomingMessage & ExpressRequestLike;
+    httpMiddleware(expressReq, res, () => {
+      void (async () => {
         if (url.pathname === '/') {
+          expressReq.route = { path: '/' };
           writeJSON(res, 200, {
-            service: SERVICE_NAME,
-            endpoints: ['GET /hello?name=world', 'GET /work?delay_ms=250', 'GET /error'],
+            service: obs.config().serviceName,
+            endpoints: [
+              'GET /hello?name=world',
+              'GET /work?delay_ms=250',
+              'GET /error',
+            ],
           });
           return;
         }
         if (url.pathname === '/hello') {
+          expressReq.route = { path: '/hello' };
           const name = url.searchParams.get('name') || 'world';
           logger.info('hello request', { name });
           writeJSON(res, 200, { message: `hello, ${name}` });
           return;
         }
         if (url.pathname === '/work') {
+          expressReq.route = { path: '/work' };
           const delayMs = boundedDelay(url.searchParams.get('delay_ms'));
           await new Promise((resolve) => setTimeout(resolve, delayMs));
           writeJSON(res, 200, { worked_for_ms: delayMs });
           return;
         }
         if (url.pathname === '/error') {
-          logger.error('example failure');
+          expressReq.route = { path: '/error' };
+          const err = new Error('example failure');
+          recordAppError('DEMO_EXAMPLE_ERROR', err);
+          logger.error('example failure', { error: err });
           writeJSON(res, 500, { error: 'example failure' });
-          throw new Error('example failure');
+          return;
         }
         writeJSON(res, 404, { error: 'not found' });
-      })
-      .catch(() => {
-        // Error already recorded on the span & metrics.
-      });
+      })();
+    });
   });
 
   const port = Number(process.env.PORT || 18080);

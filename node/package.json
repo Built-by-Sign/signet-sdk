@@ -55,6 +55,16 @@
       "types": "./dist/observable/index.d.ts",
       "import": "./dist/observable/index.js",
       "require": "./dist/observable/index.cjs"
+    },
+    "./contrib/express": {
+      "types": "./dist/contrib/express/index.d.ts",
+      "import": "./dist/contrib/express/index.js",
+      "require": "./dist/contrib/express/index.cjs"
+    },
+    "./contrib/nestjs": {
+      "types": "./dist/contrib/nestjs/index.d.ts",
+      "import": "./dist/contrib/nestjs/index.js",
+      "require": "./dist/contrib/nestjs/index.cjs"
     }
   },
   "scripts": {

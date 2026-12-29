@@ -4,4 +4,10 @@ export {
   ObservableOp,
   createOp,
 } from './op.js';
-export { endSpan, withSpan } from './span.js';
+export {
+  ATTR_APP_ERROR_CODE,
+  type RecordAppErrorOptions,
+  recordAppError,
+  endSpan,
+  withSpan,
+} from './span.js';

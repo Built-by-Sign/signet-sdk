@@ -10,6 +10,8 @@ export default defineConfig({
     'runtime/index': 'src/runtime/index.ts',
     'health/index': 'src/health/index.ts',
     'observable/index': 'src/observable/index.ts',
+    'contrib/express/index': 'src/contrib/express/index.ts',
+    'contrib/nestjs/index': 'src/contrib/nestjs/index.ts',
   },
   format: ['esm', 'cjs'],
   dts: true,

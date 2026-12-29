@@ -5,6 +5,8 @@ import type { TLSConfig } from './otlp/transport.js';
 
 export type LogLevel = 'debug' | 'info' | 'warn' | 'error';
 
+export type ResourceAttributeValue = string | number | boolean;
+
 export interface MetricsConfig {
   enabled?: boolean;
   /** Views customize metric names, aggregation, and histogram buckets. */
@@ -50,6 +52,10 @@ export interface SignetConfig {
   instanceId?: string;
   /** e.g. "production", "staging", "development". */
   environment?: string;
+  /** Optional Kubernetes namespace (`k8s.namespace.name`). */
+  namespace?: string;
+  /** Additional resource attributes (e.g. `k8s.pod.name`, `k8s.node.name`). */
+  resourceAttributes?: Record<string, ResourceAttributeValue>;
 
   /** Shared OTLP URL: grpc://, grpcs://, http://, or https:// */
   otlpEndpoint?: string;
@@ -57,6 +63,12 @@ export interface SignetConfig {
   otlpTls?: TLSConfig;
   /** undefined inherits exporter environment headers; {} explicitly clears them. */
   otlpHeaders?: Record<string, string>;
+
+  /**
+   * When true, replaces any pre-existing global OTel ContextManager (useful when
+   * another SDK such as Sentry v9 registered a context manager earlier).
+   */
+  forceContextManager?: boolean;
 
   metrics?: MetricsConfig;
   tracing?: TracingConfig;
@@ -68,9 +80,12 @@ export interface ResolvedSignetConfig {
   serviceVersion?: string;
   instanceId: string;
   environment?: string;
+  namespace?: string;
+  resourceAttributes?: Record<string, ResourceAttributeValue>;
   otlpEndpoint?: string;
   otlpTls?: TLSConfig;
   otlpHeaders?: Record<string, string>;
+  forceContextManager?: boolean;
   metrics: MetricsConfig;
   tracing: TracingConfig;
   logging: LoggingConfig;
@@ -153,5 +168,190 @@ export function tlsConfigFromFiles(
     minVersion: 'TLSv1.2',
     ...(cert !== undefined ? { cert } : {}),
     ...(key !== undefined ? { key } : {}),
+  };
+}
+
+export interface ConfigFromEnvOverrides extends Partial<SignetConfig> {
+  /**
+   * Default enabled state for signals when an OTLP endpoint is configured and
+   * signal-specific env flags (`SIGNET_*_ENABLED`) are unset. Defaults to `true`.
+   */
+  defaultEnabledWhenEndpointSet?: boolean;
+}
+
+function parseBoolEnv(raw: string | undefined): boolean | undefined {
+  if (raw === undefined) {
+    return undefined;
+  }
+  const normalized = raw.trim().toLowerCase();
+  if (normalized === 'true' || normalized === '1' || normalized === 'yes') {
+    return true;
+  }
+  if (normalized === 'false' || normalized === '0' || normalized === 'no') {
+    return false;
+  }
+  throw new Error(`signet: invalid boolean environment value "${raw}"`);
+}
+
+function parseNumberEnv(raw: string | undefined, name: string): number | undefined {
+  if (raw === undefined || raw.trim() === '') {
+    return undefined;
+  }
+  const num = Number(raw);
+  if (!Number.isFinite(num)) {
+    throw new Error(`signet: invalid numeric value for ${name}`);
+  }
+  return num;
+}
+
+function parseLogLevelEnv(raw: string | undefined): LogLevel | undefined {
+  if (raw === undefined || raw.trim() === '') {
+    return undefined;
+  }
+  const normalized = raw.trim().toLowerCase();
+  if (
+    normalized === 'debug' ||
+    normalized === 'info' ||
+    normalized === 'warn' ||
+    normalized === 'error'
+  ) {
+    return normalized;
+  }
+  throw new Error(`signet: invalid SIGNET_LOGGING_LEVEL "${raw}"`);
+}
+
+/**
+ * Builds a `SignetConfig` from Signet / OpenTelemetry environment variables with
+ * optional programmatic overrides.
+ *
+ * Supported env vars:
+ * - `OTEL_SERVICE_NAME` / `SIGNET_SERVICE_NAME`
+ * - `OTEL_SERVICE_VERSION` / `SIGNET_SERVICE_VERSION`
+ * - `OTEL_SERVICE_INSTANCE_ID` / `POD_NAME`
+ * - `OTEL_ENVIRONMENT` / `APP_ENV` / `NODE_ENV`
+ * - `K8S_NAMESPACE_NAME` / `POD_NAMESPACE`
+ * - `OTEL_ENDPOINT` / `OTEL_EXPORTER_OTLP_ENDPOINT`
+ * - `OTEL_EXPORTER_OTLP_CERTIFICATE` (+ optional `OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE`, `OTEL_EXPORTER_OTLP_CLIENT_KEY`)
+ * - `SIGNET_OTLP_API_KEY` (maps to `Authorization: Bearer <key>`)
+ * - `SIGNET_METRICS_ENABLED`, `SIGNET_TRACING_ENABLED`, `SIGNET_LOGGING_ENABLED`
+ * - `SIGNET_METRICS_PUSH_INTERVAL_MS`, `SIGNET_TRACING_SAMPLE_RATIO`, `SIGNET_LOGGING_LEVEL`
+ *
+ * When no OTLP endpoint is configured, signals default to disabled so local dev
+ * environments without a Signet receiver start cleanly.
+ */
+export function configFromEnv(
+  overrides: ConfigFromEnvOverrides = {},
+  env: NodeJS.ProcessEnv = process.env,
+): SignetConfig {
+  const { defaultEnabledWhenEndpointSet = true, ...restOverrides } = overrides;
+
+  const serviceName =
+    restOverrides.serviceName ??
+    env.OTEL_SERVICE_NAME?.trim() ??
+    env.SIGNET_SERVICE_NAME?.trim() ??
+    '';
+
+  const serviceVersion =
+    restOverrides.serviceVersion ??
+    env.OTEL_SERVICE_VERSION?.trim() ??
+    env.SIGNET_SERVICE_VERSION?.trim();
+
+  const instanceId =
+    restOverrides.instanceId ??
+    env.OTEL_SERVICE_INSTANCE_ID?.trim() ??
+    env.POD_NAME?.trim();
+
+  const environment =
+    restOverrides.environment ??
+    env.OTEL_ENVIRONMENT?.trim() ??
+    env.APP_ENV?.trim() ??
+    env.NODE_ENV?.trim();
+
+  const namespace =
+    restOverrides.namespace ??
+    env.K8S_NAMESPACE_NAME?.trim() ??
+    env.POD_NAMESPACE?.trim();
+
+  const otlpEndpoint =
+    restOverrides.otlpEndpoint ??
+    env.OTEL_ENDPOINT?.trim() ??
+    env.OTEL_EXPORTER_OTLP_ENDPOINT?.trim();
+
+  const isSecureEndpoint = Boolean(
+    otlpEndpoint && (otlpEndpoint.startsWith('https://') || otlpEndpoint.startsWith('grpcs://')),
+  );
+
+  let otlpTls = restOverrides.otlpTls;
+  if (otlpTls === undefined && isSecureEndpoint) {
+    const caFile = env.OTEL_EXPORTER_OTLP_CERTIFICATE?.trim();
+    const certFile = env.OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE?.trim();
+    const keyFile = env.OTEL_EXPORTER_OTLP_CLIENT_KEY?.trim();
+    if (caFile) {
+      otlpTls = tlsConfigFromFiles({
+        caFile,
+        ...(certFile ? { certFile } : {}),
+        ...(keyFile ? { keyFile } : {}),
+      });
+    }
+  }
+
+  let otlpHeaders = restOverrides.otlpHeaders;
+  if (otlpHeaders === undefined) {
+    const apiKey = env.SIGNET_OTLP_API_KEY?.trim();
+    if (apiKey) {
+      otlpHeaders = { Authorization: `Bearer ${apiKey}` };
+    }
+  }
+
+  const defaultSignalEnabled = Boolean(otlpEndpoint) && defaultEnabledWhenEndpointSet;
+
+  const envMetricsEnabled = parseBoolEnv(env.SIGNET_METRICS_ENABLED);
+  const envTracingEnabled = parseBoolEnv(env.SIGNET_TRACING_ENABLED);
+  const envLoggingEnabled = parseBoolEnv(env.SIGNET_LOGGING_ENABLED);
+
+  const envPushIntervalMs = parseNumberEnv(
+    env.SIGNET_METRICS_PUSH_INTERVAL_MS,
+    'SIGNET_METRICS_PUSH_INTERVAL_MS',
+  );
+  const envSampleRatio = parseNumberEnv(
+    env.SIGNET_TRACING_SAMPLE_RATIO,
+    'SIGNET_TRACING_SAMPLE_RATIO',
+  );
+  const envLogLevel = parseLogLevelEnv(env.SIGNET_LOGGING_LEVEL);
+
+  const metrics: MetricsConfig = {
+    enabled:
+      restOverrides.metrics?.enabled ??
+      envMetricsEnabled ??
+      (defaultSignalEnabled || Boolean(restOverrides.metrics?.readers?.length)),
+    ...(envPushIntervalMs !== undefined ? { pushIntervalMs: envPushIntervalMs } : {}),
+    ...restOverrides.metrics,
+  };
+
+  const tracing: TracingConfig = {
+    enabled: restOverrides.tracing?.enabled ?? envTracingEnabled ?? defaultSignalEnabled,
+    ...(envSampleRatio !== undefined ? { sampleRatio: envSampleRatio } : {}),
+    ...restOverrides.tracing,
+  };
+
+  const logging: LoggingConfig = {
+    enabled: restOverrides.logging?.enabled ?? envLoggingEnabled ?? defaultSignalEnabled,
+    ...(envLogLevel !== undefined ? { level: envLogLevel } : {}),
+    ...restOverrides.logging,
+  };
+
+  return {
+    ...restOverrides,
+    serviceName,
+    ...(serviceVersion ? { serviceVersion } : {}),
+    ...(instanceId ? { instanceId } : {}),
+    ...(environment ? { environment } : {}),
+    ...(namespace ? { namespace } : {}),
+    ...(otlpEndpoint ? { otlpEndpoint } : {}),
+    ...(otlpTls !== undefined ? { otlpTls } : {}),
+    ...(otlpHeaders !== undefined ? { otlpHeaders } : {}),
+    metrics,
+    tracing,
+    logging,
   };
 }

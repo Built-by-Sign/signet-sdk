@@ -1,10 +1,53 @@
 import {
   SpanStatusCode,
+  trace,
   type Context,
   type Span,
   type SpanOptions,
   type Tracer,
 } from '@opentelemetry/api';
+
+export const ATTR_APP_ERROR_CODE = 'app.error.code';
+
+export interface RecordAppErrorOptions {
+  /** Target span; defaults to the currently active span. */
+  span?: Span;
+  /**
+   * Whether to mark the span status as ERROR. Defaults to `true`.
+   * Set to `false` if you only want to tag `app.error.code` without marking
+   * the span status as ERROR.
+   */
+  markSpanError?: boolean;
+}
+
+/**
+ * Attaches Signet's `app.error.code` attribute to the active (or provided) span
+ * so Signet dashboards can filter errors by business error code. Optionally
+ * records `err` as an exception and sets SpanStatusCode.ERROR.
+ */
+export function recordAppError(
+  code: string,
+  err?: unknown,
+  options: RecordAppErrorOptions = {},
+): void {
+  const span = options.span ?? trace.getActiveSpan();
+  if (!span) {
+    return;
+  }
+  if (code) {
+    span.setAttribute(ATTR_APP_ERROR_CODE, code);
+  }
+  const markSpanError = options.markSpanError ?? true;
+  if (err !== undefined && err !== null) {
+    const error = err instanceof Error ? err : new Error(String(err));
+    span.recordException(error);
+    if (markSpanError) {
+      span.setStatus({ code: SpanStatusCode.ERROR, message: error.message });
+    }
+  } else if (markSpanError && code) {
+    span.setStatus({ code: SpanStatusCode.ERROR, message: code });
+  }
+}
 
 /**
  * Ends `span`, recording `err` and setting SpanStatusCode.ERROR when `err` is provided.

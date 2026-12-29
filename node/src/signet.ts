@@ -15,12 +15,14 @@ import {
 import type { LoggerProvider } from '@opentelemetry/sdk-logs';
 import type { MeterProvider } from '@opentelemetry/sdk-metrics';
 import type { TracerProvider } from '@opentelemetry/sdk-trace';
-import type {
-  LoggingConfig,
-  MetricsConfig,
-  ResolvedSignetConfig,
-  SignetConfig,
-  TracingConfig,
+import {
+  configFromEnv,
+  type ConfigFromEnvOverrides,
+  type LoggingConfig,
+  type MetricsConfig,
+  type ResolvedSignetConfig,
+  type SignetConfig,
+  type TracingConfig,
 } from './config.js';
 import { createHealthHandler, type HealthHandler } from './health/handler.js';
 import {
@@ -96,6 +98,7 @@ async function runWithTimeout(fn: () => Promise<void>, timeoutMs: number): Promi
 function shallowCopyConfig(cfg: ResolvedSignetConfig): ResolvedSignetConfig {
   return {
     ...cfg,
+    ...(cfg.resourceAttributes ? { resourceAttributes: { ...cfg.resourceAttributes } } : {}),
     ...(cfg.otlpTls ? { otlpTls: cloneTLSConfig(cfg.otlpTls) } : {}),
     ...(cfg.otlpHeaders ? { otlpHeaders: { ...cfg.otlpHeaders } } : {}),
     metrics: {
@@ -110,9 +113,13 @@ function shallowCopyConfig(cfg: ResolvedSignetConfig): ResolvedSignetConfig {
 
 let contextManagerInstalled = false;
 
-function ensureContextManager(): void {
-  if (contextManagerInstalled) {
+function ensureContextManager(force = false): void {
+  if (contextManagerInstalled && !force) {
     return;
+  }
+  if (force) {
+    otelContext.disable();
+    contextManagerInstalled = false;
   }
   const manager = new AsyncLocalStorageContextManager();
   manager.enable();
@@ -247,9 +254,16 @@ export function init(input: SignetConfig): Signet {
     ...(input.serviceVersion !== undefined ? { serviceVersion: input.serviceVersion } : {}),
     instanceId,
     ...(input.environment !== undefined ? { environment: input.environment } : {}),
+    ...(input.namespace !== undefined ? { namespace: input.namespace } : {}),
+    ...(input.resourceAttributes !== undefined
+      ? { resourceAttributes: { ...input.resourceAttributes } }
+      : {}),
     ...(input.otlpEndpoint !== undefined ? { otlpEndpoint: input.otlpEndpoint } : {}),
     ...(clonedTls !== undefined ? { otlpTls: clonedTls } : {}),
     ...(headers !== undefined ? { otlpHeaders: headers } : {}),
+    ...(input.forceContextManager !== undefined
+      ? { forceContextManager: input.forceContextManager }
+      : {}),
     metrics: { ...(input.metrics ?? {}) } as MetricsConfig,
     tracing: { ...(input.tracing ?? {}) } as TracingConfig,
     logging: { ...(input.logging ?? {}) } as LoggingConfig,
@@ -352,9 +366,7 @@ export function init(input: SignetConfig): Signet {
     }
 
     // --- Global registration: only after all enabled providers succeeded ---
-    if (meterProvider || tracerProvider || loggerProvider) {
-      ensureContextManager();
-    }
+    ensureContextManager(cfg.forceContextManager);
     if (meterProvider) {
       otelMetrics.disable();
       otelMetrics.setGlobalMeterProvider(meterProvider);
@@ -386,4 +398,15 @@ export function init(input: SignetConfig): Signet {
     cleanupOnError();
     throw err;
   }
+}
+
+/**
+ * Convenience wrapper that resolves `SignetConfig` from environment variables
+ * via `configFromEnv()` and initializes Signet in one call.
+ */
+export function initFromEnv(
+  overrides?: ConfigFromEnvOverrides,
+  env?: NodeJS.ProcessEnv,
+): Signet {
+  return init(configFromEnv(overrides, env));
 }
