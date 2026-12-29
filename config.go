@@ -4,6 +4,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"fmt"
+	"log/slog"
 	"os"
 	"time"
 
@@ -25,6 +26,17 @@ type Config struct {
 
 	Metrics MetricsConfig // Enabled defaults to false
 	Tracing TracingConfig // Enabled defaults to false
+	Logging LoggingConfig // Enabled defaults to false
+}
+
+// LoggingConfig controls OTLP log export and the otelslog bridge built by WithLogging.
+type LoggingConfig struct {
+	Enabled        bool
+	ExportInterval time.Duration // batch export interval; 0 = default (1s)
+	MaxBatchSize   int           // max log records per batch; 0 = min(512, resolved MaxQueueSize)
+	MaxQueueSize   int           // in-memory queue capacity; 0 = default (2048)
+	Level          slog.Leveler  // minimum level for OTLP export; nil defaults to slog.LevelInfo
+	AddSource      bool          // include code.file.path, code.function.name, and code.line.number
 }
 
 // MetricsConfig controls metrics export.

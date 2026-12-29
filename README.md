@@ -19,11 +19,14 @@ an OTLP receiver with TLS and a Bearer API key.
 
 Import `github.com/built-by-sign/signet-sdk` as `signet`. Call
 [`signet.Init`](signet.go) at startup with a service name and enable metrics,
-tracing, or both. Set an OTLP HTTP or gRPC endpoint to export telemetry. Enabling
-metrics also registers Go runtime metrics and a service heartbeat.
+tracing, and/or OTLP logging. Set an OTLP HTTP or gRPC endpoint to export
+telemetry. Enabling metrics also registers Go runtime metrics and a service
+heartbeat.
 
-Use `WithLogging` to add service identity and trace context to a `slog.Handler`.
-Use the [HTTP adapter](contrib/nethttp/handler.go) or
+Use `WithLogging` to add service identity and trace context to a `slog.Handler`,
+and to bridge records to OTLP when `Logging.Enabled` is true (pass `nil` for
+OTLP-only export, or a local handler to fan out to both). Use the
+[HTTP adapter](contrib/nethttp/handler.go) or
 [Kratos adapter](contrib/kratos/signet.go) to instrument requests, and
 [`observable`](observable/decorator.go) to instrument individual operations.
 Call `Close` during shutdown to flush pending telemetry.
