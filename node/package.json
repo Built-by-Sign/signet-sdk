@@ -3,6 +3,14 @@
   "version": "0.1.0",
   "description": "Signet OpenTelemetry observability SDK for Node.js and TypeScript",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Built-by-Sign/signet-sdk.git",
+    "directory": "node"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
   "type": "module",
   "engines": {
     "node": ">=22.15.0"
