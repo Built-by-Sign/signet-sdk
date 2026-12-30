@@ -23,12 +23,43 @@ function formatMessage(message: unknown): string {
     return message;
   }
   if (message instanceof Error) {
-    return message.message;
+    try {
+      const msg = message.message;
+      return typeof msg === 'string' ? msg : String(msg);
+    } catch {
+      return '[Unserializable]';
+    }
   }
   try {
     return JSON.stringify(message);
   } catch {
-    return String(message);
+    try {
+      return String(message);
+    } catch {
+      return '[Unserializable]';
+    }
+  }
+}
+
+function safeCopyObjectFields(
+  target: Record<string, unknown>,
+  source: Record<string, unknown>,
+): void {
+  let keys: string[];
+  try {
+    keys = Object.keys(source);
+  } catch {
+    return;
+  }
+  for (const key of keys) {
+    if (key === '__proto__') {
+      continue;
+    }
+    try {
+      target[key] = source[key];
+    } catch {
+      target[key] = '[Unserializable]';
+    }
   }
 }
 
@@ -74,7 +105,7 @@ function parseNestParams(
   }
 
   if (params.length === 1 && params[0] && typeof params[0] === 'object' && !Array.isArray(params[0])) {
-    Object.assign(attrs, params[0] as Record<string, unknown>);
+    safeCopyObjectFields(attrs, params[0] as Record<string, unknown>);
   } else if (params.length > 0) {
     attrs.args = params;
   }

@@ -26,7 +26,11 @@ import {
   type ExpressResponseLike,
 } from '../src/contrib/express/index.js';
 import { recordAppError } from '../src/observable/span.js';
-import { createAxiosTraceInterceptor, injectTraceHeaders } from '../src/tracing/propagation.js';
+import {
+  createAxiosTraceInterceptor,
+  injectTraceHeaders,
+  type AxiosRequestConfigLike,
+} from '../src/tracing/propagation.js';
 
 class ManualMetricReader extends MetricReader {
   protected async onForceFlush(): Promise<void> {}
@@ -78,19 +82,32 @@ describe('contrib/express & propagation', () => {
     contextManager.disable();
   });
 
-  it('resolves Express route templates without falling back to raw URL', () => {
+  it('resolves Express route templates without falling back to raw URL or untrusted req.baseUrl', () => {
     expect(
       resolveExpressRoute({
-        baseUrl: '/api/v1/orders',
-        route: { path: '/:id' },
+        baseUrl: '/tenants/tenantA',
+        route: { path: '/items/:id' },
       }),
-    ).toBe('/api/v1/orders/:id');
+    ).toBe('/items/:id');
 
     expect(
-      resolveExpressRoute({
-        baseUrl: '/api',
-        route: { path: '/' },
-      }),
+      resolveExpressRoute(
+        {
+          baseUrl: '/tenants/tenantA',
+          route: { path: '/items/:id' },
+        },
+        '/tenants/:tenant',
+      ),
+    ).toBe('/tenants/:tenant/items/:id');
+
+    expect(
+      resolveExpressRoute(
+        {
+          baseUrl: '/api',
+          route: { path: '/' },
+        },
+        '/api',
+      ),
     ).toBe('/api');
 
     expect(
@@ -104,6 +121,7 @@ describe('contrib/express & propagation', () => {
     const middleware = createExpressMiddleware({
       tracer: tracerProvider.getTracer('test-svc'),
       meter: meterProvider.getMeter('test-svc'),
+      mountPath: '/api/orders',
     });
 
     const parentTraceId = '0af7651916cd43dd8448eb211c80319c';
@@ -174,6 +192,7 @@ describe('contrib/express & propagation', () => {
     const middleware = createExpressMiddleware({
       tracer: tracerProvider.getTracer('test-svc'),
       meter: meterProvider.getMeter('test-svc'),
+      mountPath: '/api',
     });
 
     const req: ExpressRequestLike = {
@@ -353,5 +372,165 @@ describe('contrib/express & propagation', () => {
       .flatMap((sm) => sm.metrics)
       .find((m) => m.descriptor.name === 'http.server.request.duration');
     expect(duration?.dataPoints[0]?.attributes['http.request.method']).toBe('_OTHER');
+  });
+
+  it('keeps http.route bounded across parameterized router mounts (never leaks req.baseUrl tenant IDs)', async () => {
+    const middleware = createExpressMiddleware({
+      tracer: tracerProvider.getTracer('test-svc'),
+      meter: meterProvider.getMeter('test-svc'),
+    });
+
+    for (const tenant of ['tenantA', 'tenantB']) {
+      const req: ExpressRequestLike = {
+        method: 'GET',
+        originalUrl: `/tenants/${tenant}/items/42`,
+        headers: {},
+      };
+      const res = new FakeResponse();
+      middleware(req, res, () => {
+        // Express populates req.baseUrl with concrete matched params on app.use('/tenants/:tenant', router)
+        req.baseUrl = `/tenants/${tenant}`;
+        req.route = { path: '/items/:id' };
+        res.finish(200);
+      });
+    }
+
+    const spans = spanExporter.getFinishedSpans();
+    expect(spans).toHaveLength(2);
+    expect(spans[0]!.name).toBe('GET /items/:id');
+    expect(spans[1]!.name).toBe('GET /items/:id');
+    expect(spans[0]!.attributes['http.route']).toBe('/items/:id');
+    expect(spans[1]!.attributes['http.route']).toBe('/items/:id');
+
+    const collected = await metricReader.collect();
+    const duration = collected.resourceMetrics.scopeMetrics
+      .flatMap((sm) => sm.metrics)
+      .find((m) => m.descriptor.name === 'http.server.request.duration');
+    expect(duration?.dataPoints).toHaveLength(1);
+    expect(duration?.dataPoints[0]?.attributes['http.route']).toBe('/items/:id');
+  });
+
+  it('strips traceparent, tracestate, and baggage on cross-host redirects and preserves existing beforeRedirect', () => {
+    const parentTraceId = '0af7651916cd43dd8448eb211c80319c';
+    const parentSpanId = 'b7ad6b7169203331';
+    const activeCtx = propagation.setBaggage(
+      trace.setSpanContext(otelContext.active(), {
+        traceId: parentTraceId,
+        spanId: parentSpanId,
+        traceFlags: 1,
+      }),
+      propagation.createBaggage({ tenant: { value: 'secret' } }),
+    );
+
+    const interceptor = createAxiosTraceInterceptor({
+      allowedHosts: ['trusted.internal'],
+    });
+
+    let callerHookCalls = 0;
+    const cfg = otelContext.with(activeCtx, () =>
+      interceptor<AxiosRequestConfigLike>({
+        url: 'https://trusted.internal/start',
+        headers: {
+          tracestate: 'vendor=1',
+          'x-keep': 'yes',
+        } as Record<string, string>,
+        beforeRedirect() {
+          callerHookCalls++;
+        },
+      }),
+    );
+
+    // Hop 1 (trusted host): headers propagated
+    expect((cfg.headers as Record<string, string>).traceparent).toContain(parentTraceId);
+    expect((cfg.headers as Record<string, string>).baggage).toBe('tenant=secret');
+    expect(cfg.beforeRedirect).toBeTypeOf('function');
+
+    // Hop 2a (still trusted): headers kept
+    const trustedHopOptions = {
+      protocol: 'https:',
+      hostname: 'trusted.internal',
+      path: '/next',
+      headers: { ...(cfg.headers as Record<string, string>) },
+    };
+    cfg.beforeRedirect!(trustedHopOptions, { statusCode: 302, headers: {} }, {});
+    expect(trustedHopOptions.headers.traceparent).toContain(parentTraceId);
+    expect(trustedHopOptions.headers.baggage).toBe('tenant=secret');
+    expect(callerHookCalls).toBe(1);
+
+    // Hop 2b (untrusted host): propagation headers stripped, other headers preserved
+    const untrustedHopOptions = {
+      protocol: 'https:',
+      hostname: 'external.attacker.example',
+      path: '/steal',
+      headers: {
+        Traceparent: (cfg.headers as Record<string, string>).traceparent,
+        TraceState: 'vendor=1',
+        Baggage: (cfg.headers as Record<string, string>).baggage,
+        'x-keep': 'yes',
+      },
+    };
+    cfg.beforeRedirect!(untrustedHopOptions, { statusCode: 302, headers: {} }, {});
+    expect(untrustedHopOptions.headers.Traceparent).toBeUndefined();
+    expect(untrustedHopOptions.headers.TraceState).toBeUndefined();
+    expect(untrustedHopOptions.headers.Baggage).toBeUndefined();
+    expect(untrustedHopOptions.headers['x-keep']).toBe('yes');
+    expect(callerHookCalls).toBe(2);
+
+    // Default Axios adapter chain ['xhr', 'http', 'fetch'] resolves to Node 'http' -> installs beforeRedirect
+    const defaultChainCfg = otelContext.with(activeCtx, () =>
+      interceptor<AxiosRequestConfigLike>({
+        url: 'https://trusted.internal/start',
+        adapter: ['xhr', 'http', 'fetch'],
+        headers: {} as Record<string, string>,
+      }),
+    );
+    expect(defaultChainCfg.beforeRedirect).toBeTypeOf('function');
+    expect(defaultChainCfg.maxRedirects).toBeUndefined();
+
+    // Non-http adapter (or ['fetch', 'http']) cannot run beforeRedirect -> disable automatic redirects
+    const fetchAdapterCfg = otelContext.with(activeCtx, () =>
+      interceptor<AxiosRequestConfigLike>({
+        url: 'https://trusted.internal/start',
+        adapter: 'fetch',
+        headers: {} as Record<string, string>,
+      }),
+    );
+    expect(fetchAdapterCfg.maxRedirects).toBe(0);
+
+    const fetchFirstChainCfg = otelContext.with(activeCtx, () =>
+      interceptor<AxiosRequestConfigLike>({
+        url: 'https://trusted.internal/start',
+        adapter: ['fetch', 'http'],
+        headers: {} as Record<string, string>,
+      }),
+    );
+    expect(fetchFirstChainCfg.maxRedirects).toBe(0);
+  });
+
+  it('injectTraceHeaders supports native Fetch Headers, plain objects, and custom set()-only header objects', () => {
+    const parentTraceId = '0af7651916cd43dd8448eb211c80319c';
+    const parentSpanId = 'b7ad6b7169203331';
+    const ctx = trace.setSpanContext(otelContext.active(), {
+      traceId: parentTraceId,
+      spanId: parentSpanId,
+      traceFlags: 1,
+    });
+
+    const nativeHeaders: Headers = injectTraceHeaders(new Headers(), ctx);
+    expect(nativeHeaders.get('traceparent')).toBe(`00-${parentTraceId}-${parentSpanId}-01`);
+
+    const plain: Record<string, string> = injectTraceHeaders({ 'x-existing': '1' }, ctx);
+    expect(plain['x-existing']).toBe('1');
+    expect(plain['traceparent']).toBe(`00-${parentTraceId}-${parentSpanId}-01`);
+
+    class AxiosHeadersLike {
+      readonly map = new Map<string, string>();
+      set(name: string, value: string): this {
+        this.map.set(name.toLowerCase(), value);
+        return this;
+      }
+    }
+    const axiosLike: AxiosHeadersLike = injectTraceHeaders(new AxiosHeadersLike(), ctx);
+    expect(axiosLike.map.get('traceparent')).toBe(`00-${parentTraceId}-${parentSpanId}-01`);
   });
 });

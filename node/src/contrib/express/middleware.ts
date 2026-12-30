@@ -58,10 +58,19 @@ export interface ExpressMiddlewareOptions {
   /** Optional predicate; returning `true` bypasses instrumentation for the request. */
   ignoreRequest?: (req: ExpressRequestLike) => boolean;
   /**
-   * Custom route resolver. If omitted, derives `req.baseUrl + req.route.path`
-   * when matched by Express (never falling back to raw URL to prevent high cardinality).
+   * Custom route resolver. If omitted, derives the Express matched route template
+   * from `req.route.path` (plus an explicit static `mountPath` if configured).
+   * `req.baseUrl` is intentionally NOT prepended by default because Express
+   * substitutes dynamic mount parameters (e.g. `/tenants/:tenant` -> `/tenants/acme`)
+   * into `req.baseUrl`, which would cause unbounded metric cardinality.
    */
   resolveRoute?: (req: ExpressRequestLike) => string | undefined;
+  /**
+   * Optional explicit static route mount prefix (e.g. `'/api/v1'` or `'/tenants/:tenant'`)
+   * prepended to `req.route.path` when using the default route resolver.
+   * Only set this to a bounded template string, never to concrete request values.
+   */
+  mountPath?: string;
   /**
    * Whether to record `http.server.request.duration` histogram metric. Defaults to `true`.
    */
@@ -149,24 +158,39 @@ function normalizeRoutePart(part: string | RegExp | Array<string | RegExp> | und
 }
 
 /**
- * Extracts the Express matched route template (`req.baseUrl + req.route.path`).
+ * Extracts the bounded Express matched route template (`mountPath + req.route.path`).
+ *
  * Returns `undefined` if no Express route matched — never falls back to raw URL.
+ * Intentionally ignores `req.baseUrl` because Express populates `req.baseUrl` with
+ * concrete matched URL segments for parameterized router mounts (such as
+ * `app.use('/tenants/:tenant', router)`), which would explode metric cardinality
+ * and leak tenant/entity identifiers into `http.route`.
+ *
+ * Pass an explicit template `mountPath` (for example `'/api/v1'` or
+ * `'/tenants/:tenant'`) when mounting a router under a known prefix, or supply a
+ * custom `resolveRoute` option to `createExpressMiddleware`.
  */
-export function resolveExpressRoute(req: ExpressRequestLike): string | undefined {
+export function resolveExpressRoute(
+  req: ExpressRequestLike,
+  mountPath?: string,
+): string | undefined {
   const routePath = normalizeRoutePart(req.route?.path);
   if (!routePath) {
     return undefined;
   }
-  const base = req.baseUrl ?? '';
+  const base = mountPath?.trim() ?? '';
   if (!base) {
     return routePath.startsWith('/') ? routePath : `/${routePath}`;
   }
-  const cleanBase = base.endsWith('/') ? base.slice(0, -1) : base;
+  const prefixedBase = base.startsWith('/') ? base : `/${base}`;
+  const cleanBase = prefixedBase.length > 1 && prefixedBase.endsWith('/')
+    ? prefixedBase.slice(0, -1)
+    : prefixedBase;
   if (routePath === '/') {
     return cleanBase || '/';
   }
   const cleanRoute = routePath.startsWith('/') ? routePath : `/${routePath}`;
-  return `${cleanBase}${cleanRoute}`;
+  return cleanBase === '/' ? cleanRoute : `${cleanBase}${cleanRoute}`;
 }
 
 function shouldIgnorePath(
@@ -218,7 +242,9 @@ export function createExpressMiddleware(
 ): ExpressMiddleware {
   const scopeName = options.scopeName ?? 'signet.http';
   const ignorePaths = options.ignorePaths ?? DEFAULT_IGNORE_PATHS;
-  const resolveRoute = options.resolveRoute ?? resolveExpressRoute;
+  const resolveRoute =
+    options.resolveRoute ??
+    ((req: ExpressRequestLike) => resolveExpressRoute(req, options.mountPath));
   const recordMetrics = options.recordMetrics ?? true;
   const trustIncomingTraceContext = options.trustIncomingTraceContext ?? true;
   const trustIncomingBaggage = options.trustIncomingBaggage ?? false;

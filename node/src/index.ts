@@ -16,7 +16,13 @@ export { buildResource } from './resource.js';
 export { type Endpoint, type TLSConfig } from './otlp/transport.js';
 export {
   type IncomingHeadersLike,
+  type HeaderSetterLike,
+  type PlainHeadersRecord,
   type MutableHeadersLike,
+  type AxiosBeforeRedirectOptionsLike,
+  type AxiosBeforeRedirectResponseLike,
+  type AxiosBeforeRedirectRequestLike,
+  type AxiosBeforeRedirectFn,
   type AxiosRequestConfigLike,
   type AxiosTraceInterceptorOptions,
   extractTraceContext,

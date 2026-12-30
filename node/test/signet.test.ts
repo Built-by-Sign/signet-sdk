@@ -1,8 +1,21 @@
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import { Server as GrpcServer, ServerCredentials } from '@grpc/grpc-js';
 import { afterEach, describe, expect, it } from 'vitest';
-import { context as otelContext, logs as otelLogs, trace } from '@opentelemetry/api';
-import { MetricReader } from '@opentelemetry/sdk-metrics';
+import {
+  context as otelContext,
+  logs as otelLogs,
+  metrics as otelMetrics,
+  propagation as otelPropagation,
+  trace,
+} from '@opentelemetry/api';
+import {
+  InMemoryLogRecordExporter,
+  LoggerProvider,
+  SimpleLogRecordProcessor,
+} from '@opentelemetry/sdk-logs';
+import { MeterProvider, MetricReader } from '@opentelemetry/sdk-metrics';
+import { TracerProvider } from '@opentelemetry/sdk-trace';
 import {
   createJSONSink,
   HEARTBEAT_METRIC_NAME,
@@ -11,6 +24,12 @@ import {
   type SignetConfig,
 } from '../src/index.js';
 import { createLogger } from '../src/logging/logger.js';
+import {
+  createOTLPExporter,
+  resolveOTLPTransport,
+  withExplicitHeadersEnvIsolation,
+} from '../src/otlp/transport.js';
+import { registerRuntimeMetrics } from '../src/runtime/collector.js';
 
 class ManualMetricReader extends MetricReader {
   shutdownCalls = 0;
@@ -51,9 +70,93 @@ async function startStubOTLPServer(): Promise<{
   return { server, url: `http://127.0.0.1:${port}`, requests };
 }
 
+async function startStubOTLPGrpcServer(): Promise<{
+  server: GrpcServer;
+  url: string;
+  requests: Array<{ service: 'traces' | 'metrics' | 'logs'; headers: Record<string, string> }>;
+}> {
+  const requests: Array<{
+    service: 'traces' | 'metrics' | 'logs';
+    headers: Record<string, string>;
+  }> = [];
+
+  const server = new GrpcServer();
+  const makeUnary = (service: 'traces' | 'metrics' | 'logs') => {
+    return (
+      call: { metadata: { getMap: () => Record<string, string | Buffer> } },
+      callback: (err: null, value: Buffer) => void,
+    ) => {
+      const headers: Record<string, string> = {};
+      for (const [k, v] of Object.entries(call.metadata.getMap())) {
+        headers[k.toLowerCase()] = Buffer.isBuffer(v) ? v.toString('utf8') : String(v);
+      }
+      requests.push({ service, headers });
+      callback(null, Buffer.alloc(0));
+    };
+  };
+
+  const identity = (buf: Buffer) => buf;
+
+  server.addService(
+    {
+      export: {
+        path: '/opentelemetry.proto.collector.trace.v1.TraceService/Export',
+        requestStream: false,
+        responseStream: false,
+        requestSerialize: identity,
+        requestDeserialize: identity,
+        responseSerialize: identity,
+        responseDeserialize: identity,
+      },
+    },
+    { export: makeUnary('traces') },
+  );
+  server.addService(
+    {
+      export: {
+        path: '/opentelemetry.proto.collector.metrics.v1.MetricsService/Export',
+        requestStream: false,
+        responseStream: false,
+        requestSerialize: identity,
+        requestDeserialize: identity,
+        responseSerialize: identity,
+        responseDeserialize: identity,
+      },
+    },
+    { export: makeUnary('metrics') },
+  );
+  server.addService(
+    {
+      export: {
+        path: '/opentelemetry.proto.collector.logs.v1.LogsService/Export',
+        requestStream: false,
+        responseStream: false,
+        requestSerialize: identity,
+        requestDeserialize: identity,
+        responseSerialize: identity,
+        responseDeserialize: identity,
+      },
+    },
+    { export: makeUnary('logs') },
+  );
+
+  const port = await new Promise<number>((resolve, reject) => {
+    server.bindAsync('127.0.0.1:0', ServerCredentials.createInsecure(), (err, boundPort) => {
+      if (err) {
+        reject(err);
+      } else {
+        resolve(boundPort);
+      }
+    });
+  });
+
+  return { server, url: `grpc://127.0.0.1:${port}`, requests };
+}
+
 describe('signet.init', () => {
   const instances: Signet[] = [];
   const servers: Server[] = [];
+  const grpcServers: GrpcServer[] = [];
 
   afterEach(async () => {
     while (instances.length > 0) {
@@ -62,6 +165,10 @@ describe('signet.init', () => {
     while (servers.length > 0) {
       const s = servers.pop()!;
       await new Promise<void>((resolve) => s.close(() => resolve()));
+    }
+    while (grpcServers.length > 0) {
+      const gs = grpcServers.pop()!;
+      gs.forceShutdown();
     }
   });
 
@@ -388,57 +495,205 @@ describe('signet.init', () => {
     expect(lines[0]).toContain('[MaxDepth]');
   });
 
-  it('replaces OTEL_EXPORTER_OTLP_HEADERS when otlpHeaders is explicitly set (including {})', async () => {
-    const stub = await startStubOTLPServer();
-    servers.push(stub.server);
+  it('isolates OTEL_EXPORTER_OTLP_*_HEADERS across HTTP and gRPC for traces, metrics, and logs (inherit, clear, replace, and restore on error)', async () => {
+    const httpStub = await startStubOTLPServer();
+    servers.push(httpStub.server);
+    const grpcStub = await startStubOTLPGrpcServer();
+    grpcServers.push(grpcStub.server);
 
-    const prevGlobal = process.env.OTEL_EXPORTER_OTLP_HEADERS;
-    const prevLogs = process.env.OTEL_EXPORTER_OTLP_LOGS_HEADERS;
+    const envKeys = [
+      'OTEL_EXPORTER_OTLP_HEADERS',
+      'OTEL_EXPORTER_OTLP_TRACES_HEADERS',
+      'OTEL_EXPORTER_OTLP_METRICS_HEADERS',
+      'OTEL_EXPORTER_OTLP_LOGS_HEADERS',
+    ] as const;
+    const savedEnv = new Map<string, string | undefined>();
+    for (const key of envKeys) {
+      savedEnv.set(key, process.env[key]);
+    }
+
     process.env.OTEL_EXPORTER_OTLP_HEADERS = 'Authorization=Bearer%20env-secret,X-Env-Leak=1';
-    process.env.OTEL_EXPORTER_OTLP_LOGS_HEADERS = 'X-Signal-Leak=1';
+    process.env.OTEL_EXPORTER_OTLP_TRACES_HEADERS = 'X-Traces-Env=t1';
+    process.env.OTEL_EXPORTER_OTLP_METRICS_HEADERS = 'X-Metrics-Env=m1';
+    process.env.OTEL_EXPORTER_OTLP_LOGS_HEADERS = 'X-Logs-Env=l1';
+
+    const emitAllSignals = async (obs: Signet) => {
+      const span = obs.tracerProvider()!.getTracer('hdr-test').startSpan('hdr-span');
+      span.end();
+      obs.meterProvider()!.getMeter('hdr-test').createCounter('hdr.counter').add(1);
+      obs.withLogging().info('hdr-log');
+      await Promise.all([
+        obs.tracerProvider()!.forceFlush(),
+        obs.meterProvider()!.forceFlush(),
+        obs.loggerProvider()!.forceFlush(),
+      ]);
+    };
 
     try {
-      const clearedObs = init({
-        serviceName: 'cleared-headers-svc',
-        otlpEndpoint: stub.url,
-        otlpHeaders: {},
-        logging: { enabled: true },
-      });
-      instances.push(clearedObs);
-      clearedObs.withLogging().info('cleared-check');
-      await clearedObs.loggerProvider()!.forceFlush();
+      // --- HTTP: inherit, clear ({}), replace ---
+      const httpModes: Array<{
+        name: string;
+        otlpHeaders: Record<string, string> | undefined;
+        expectAuth: string | undefined;
+        expectEnvLeak: string | undefined;
+        expectSignalEnv: { traces?: string; metrics?: string; logs?: string };
+      }> = [
+        {
+          name: 'http-inherit',
+          otlpHeaders: undefined,
+          expectAuth: 'Bearer env-secret',
+          expectEnvLeak: '1',
+          expectSignalEnv: { traces: 't1', metrics: 'm1', logs: 'l1' },
+        },
+        {
+          name: 'http-clear',
+          otlpHeaders: {},
+          expectAuth: undefined,
+          expectEnvLeak: undefined,
+          expectSignalEnv: {},
+        },
+        {
+          name: 'http-replace',
+          otlpHeaders: { Authorization: 'Bearer explicit-http' },
+          expectAuth: 'Bearer explicit-http',
+          expectEnvLeak: undefined,
+          expectSignalEnv: {},
+        },
+      ];
 
-      const explicitObs = init({
-        serviceName: 'explicit-headers-svc',
-        otlpEndpoint: stub.url,
-        otlpHeaders: { Authorization: 'Bearer explicit-token' },
-        logging: { enabled: true },
-      });
-      instances.push(explicitObs);
-      explicitObs.withLogging().info('explicit-check');
-      await explicitObs.loggerProvider()!.forceFlush();
+      for (const mode of httpModes) {
+        const startIdx = httpStub.requests.length;
+        const obs = init({
+          serviceName: mode.name,
+          otlpEndpoint: httpStub.url,
+          ...(mode.otlpHeaders !== undefined ? { otlpHeaders: mode.otlpHeaders } : {}),
+          tracing: { enabled: true },
+          metrics: { enabled: true },
+          logging: { enabled: true },
+        });
+        instances.push(obs);
+        await emitAllSignals(obs);
 
-      // Environment variables must remain restored after init
+        const batch = httpStub.requests.slice(startIdx);
+        const traceReq = batch.find((r) => r.path === '/v1/traces');
+        const metricReq = batch.find((r) => r.path === '/v1/metrics');
+        const logReq = batch.find((r) => r.path === '/v1/logs');
+        expect(traceReq, `${mode.name} traces`).toBeDefined();
+        expect(metricReq, `${mode.name} metrics`).toBeDefined();
+        expect(logReq, `${mode.name} logs`).toBeDefined();
+
+        for (const [sig, req, sigHeader] of [
+          ['traces', traceReq!, 'x-traces-env'],
+          ['metrics', metricReq!, 'x-metrics-env'],
+          ['logs', logReq!, 'x-logs-env'],
+        ] as const) {
+          expect(req.headers['authorization'], `${mode.name} ${sig} auth`).toBe(mode.expectAuth);
+          expect(req.headers['x-env-leak'], `${mode.name} ${sig} env-leak`).toBe(mode.expectEnvLeak);
+          expect(req.headers[sigHeader], `${mode.name} ${sig} signal-env`).toBe(
+            mode.expectSignalEnv[sig],
+          );
+        }
+      }
+
+      // --- gRPC: inherit, clear ({}), replace ---
+      const grpcModes: Array<{
+        name: string;
+        otlpHeaders: Record<string, string> | undefined;
+        expectAuth: string | undefined;
+        expectEnvLeak: string | undefined;
+        expectSignalEnv: { traces?: string; metrics?: string; logs?: string };
+      }> = [
+        {
+          name: 'grpc-inherit',
+          otlpHeaders: undefined,
+          expectAuth: 'Bearer env-secret',
+          expectEnvLeak: '1',
+          expectSignalEnv: { traces: 't1', metrics: 'm1', logs: 'l1' },
+        },
+        {
+          name: 'grpc-clear',
+          otlpHeaders: {},
+          expectAuth: undefined,
+          expectEnvLeak: undefined,
+          expectSignalEnv: {},
+        },
+        {
+          name: 'grpc-replace',
+          otlpHeaders: { Authorization: 'Bearer explicit-grpc' },
+          expectAuth: 'Bearer explicit-grpc',
+          expectEnvLeak: undefined,
+          expectSignalEnv: {},
+        },
+      ];
+
+      for (const mode of grpcModes) {
+        const startIdx = grpcStub.requests.length;
+        const obs = init({
+          serviceName: mode.name,
+          otlpEndpoint: grpcStub.url,
+          ...(mode.otlpHeaders !== undefined ? { otlpHeaders: mode.otlpHeaders } : {}),
+          tracing: { enabled: true },
+          metrics: { enabled: true },
+          logging: { enabled: true },
+        });
+        instances.push(obs);
+        await emitAllSignals(obs);
+
+        const batch = grpcStub.requests.slice(startIdx);
+        const traceReq = batch.find((r) => r.service === 'traces');
+        const metricReq = batch.find((r) => r.service === 'metrics');
+        const logReq = batch.find((r) => r.service === 'logs');
+        expect(traceReq, `${mode.name} traces`).toBeDefined();
+        expect(metricReq, `${mode.name} metrics`).toBeDefined();
+        expect(logReq, `${mode.name} logs`).toBeDefined();
+
+        for (const [sig, req, sigHeader] of [
+          ['traces', traceReq!, 'x-traces-env'],
+          ['metrics', metricReq!, 'x-metrics-env'],
+          ['logs', logReq!, 'x-logs-env'],
+        ] as const) {
+          expect(req.headers['authorization'], `${mode.name} ${sig} auth`).toBe(mode.expectAuth);
+          expect(req.headers['x-env-leak'], `${mode.name} ${sig} env-leak`).toBe(mode.expectEnvLeak);
+          expect(req.headers[sigHeader], `${mode.name} ${sig} signal-env`).toBe(
+            mode.expectSignalEnv[sig],
+          );
+        }
+      }
+
+      // --- Construction failure must restore all env vars ---
+      const transport = resolveOTLPTransport(httpStub.url, {});
+      expect(() =>
+        createOTLPExporter({ envName: 'TRACES', httpPath: '/v1/traces' }, transport, {
+          http: () => {
+            expect(process.env.OTEL_EXPORTER_OTLP_HEADERS).toBeUndefined();
+            expect(process.env.OTEL_EXPORTER_OTLP_TRACES_HEADERS).toBeUndefined();
+            throw new Error('exporter boom');
+          },
+          grpc: () => {
+            throw new Error('unexpected grpc');
+          },
+        }),
+      ).toThrow('exporter boom');
+
+      expect(() =>
+        withExplicitHeadersEnvIsolation(true, 'LOGS', () => {
+          expect(process.env.OTEL_EXPORTER_OTLP_HEADERS).toBeUndefined();
+          expect(process.env.OTEL_EXPORTER_OTLP_LOGS_HEADERS).toBeUndefined();
+          throw new Error('factory boom');
+        }),
+      ).toThrow('factory boom');
+
       expect(process.env.OTEL_EXPORTER_OTLP_HEADERS).toBe(
         'Authorization=Bearer%20env-secret,X-Env-Leak=1',
       );
-      expect(process.env.OTEL_EXPORTER_OTLP_LOGS_HEADERS).toBe('X-Signal-Leak=1');
-
-      const logRequests = stub.requests.filter((r) => r.path === '/v1/logs');
-      expect(logRequests.length).toBeGreaterThanOrEqual(2);
-
-      expect(logRequests[0]!.headers['authorization']).toBeUndefined();
-      expect(logRequests[0]!.headers['x-env-leak']).toBeUndefined();
-      expect(logRequests[0]!.headers['x-signal-leak']).toBeUndefined();
-
-      expect(logRequests[1]!.headers['authorization']).toBe('Bearer explicit-token');
-      expect(logRequests[1]!.headers['x-env-leak']).toBeUndefined();
-      expect(logRequests[1]!.headers['x-signal-leak']).toBeUndefined();
+      expect(process.env.OTEL_EXPORTER_OTLP_TRACES_HEADERS).toBe('X-Traces-Env=t1');
+      expect(process.env.OTEL_EXPORTER_OTLP_METRICS_HEADERS).toBe('X-Metrics-Env=m1');
+      expect(process.env.OTEL_EXPORTER_OTLP_LOGS_HEADERS).toBe('X-Logs-Env=l1');
     } finally {
-      if (prevGlobal === undefined) delete process.env.OTEL_EXPORTER_OTLP_HEADERS;
-      else process.env.OTEL_EXPORTER_OTLP_HEADERS = prevGlobal;
-      if (prevLogs === undefined) delete process.env.OTEL_EXPORTER_OTLP_LOGS_HEADERS;
-      else process.env.OTEL_EXPORTER_OTLP_LOGS_HEADERS = prevLogs;
+      for (const [key, value] of savedEnv.entries()) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
     }
   });
 
@@ -489,5 +744,197 @@ describe('signet.init', () => {
       span.end();
     }
     expect(sampledCount).toBe(0);
+  });
+
+  it('preserves early-acquired tracers, respects existing third-party providers, supports replaceGlobalProviders, and cleans up owned globals on close()', async () => {
+    const stub = await startStubOTLPServer();
+    servers.push(stub.server);
+
+    // Ensure clean global state before testing first-time init
+    trace.disable();
+    otelMetrics.disable();
+    otelLogs.disable();
+    otelPropagation.disable();
+
+    // 1. Module-level tracer acquired BEFORE init() must start recording after init()
+    const earlyTracer = trace.getTracer('early-module');
+    const obs1 = init({
+      serviceName: 'global-own-1',
+      otlpEndpoint: stub.url,
+      tracing: { enabled: true, sampleRatio: 1 },
+      metrics: { enabled: true },
+      logging: { enabled: true },
+    });
+    instances.push(obs1);
+
+    const earlySpan = earlyTracer.startSpan('early-op');
+    expect(earlySpan.isRecording()).toBe(true);
+    earlySpan.end();
+
+    // 2. Second init without replaceGlobalProviders must NOT overwrite obs1's global providers
+    const obs2 = init({
+      serviceName: 'global-own-2',
+      otlpEndpoint: stub.url,
+      tracing: { enabled: true, sampleRatio: 1 },
+      metrics: { enabled: true },
+      logging: { enabled: true },
+    });
+    instances.push(obs2);
+
+    expect(otelMetrics.getMeterProvider()).toBe(obs1.meterProvider());
+    expect(otelLogs.getLoggerProvider()).toBe(obs1.loggerProvider());
+
+    // Closing obs2 (which did not own globals) must NOT tear down obs1's globals
+    await obs2.close();
+    expect(otelMetrics.getMeterProvider()).toBe(obs1.meterProvider());
+    expect(otelLogs.getLoggerProvider()).toBe(obs1.loggerProvider());
+
+    // 3. Explicit replaceGlobalProviders: true replaces obs1's globals
+    const obs3 = init({
+      serviceName: 'global-own-3',
+      otlpEndpoint: stub.url,
+      replaceGlobalProviders: true,
+      tracing: { enabled: true, sampleRatio: 1 },
+      metrics: { enabled: true },
+      logging: { enabled: true },
+    });
+    instances.push(obs3);
+    expect(otelMetrics.getMeterProvider()).toBe(obs3.meterProvider());
+    expect(otelLogs.getLoggerProvider()).toBe(obs3.loggerProvider());
+
+    // Closing obs1 (no longer the global owner) must NOT tear down obs3's globals
+    await obs1.close();
+    expect(otelMetrics.getMeterProvider()).toBe(obs3.meterProvider());
+    expect(otelLogs.getLoggerProvider()).toBe(obs3.loggerProvider());
+
+    // Closing obs3 (the current owner) MUST clean up globals so they no longer point to closed providers
+    await obs3.close();
+    expect(otelMetrics.getMeterProvider()).not.toBe(obs3.meterProvider());
+    expect(otelLogs.getLoggerProvider()).not.toBe(obs3.loggerProvider());
+    const afterCloseDelegate = (
+      trace.getTracerProvider() as { getDelegate?: () => unknown }
+    ).getDelegate?.();
+    expect(afterCloseDelegate).not.toBe(obs3.tracerProvider());
+
+    // 4. Pre-existing third-party provider is preserved when replaceGlobalProviders is false
+    const thirdPartyTp = new TracerProvider();
+    expect(trace.setGlobalTracerProvider(thirdPartyTp)).toBe(true);
+    const obs4 = init({
+      serviceName: 'global-own-4',
+      otlpEndpoint: stub.url,
+      tracing: { enabled: true, sampleRatio: 1 },
+    });
+    instances.push(obs4);
+    const delegateWhileObs4 = (
+      trace.getTracerProvider() as { getDelegate?: () => unknown }
+    ).getDelegate?.();
+    expect(delegateWhileObs4).toBe(thirdPartyTp);
+
+    await obs4.close();
+    const delegateAfterObs4 = (
+      trace.getTracerProvider() as { getDelegate?: () => unknown }
+    ).getDelegate?.();
+    expect(delegateAfterObs4).toBe(thirdPartyTp);
+    await thirdPartyTp.shutdown();
+    trace.disable();
+  });
+
+  it('handles custom Error subclasses with throwing name/message/stack getters in both local and OTLP logging', async () => {
+    const lines: string[] = [];
+    const memExp = new InMemoryLogRecordExporter();
+    const lp = new LoggerProvider({
+      processors: [new SimpleLogRecordProcessor({ exporter: memExp })],
+    });
+
+    try {
+      const dualLogger = createLogger({
+        identity: { serviceName: 'err-getter-svc', instanceId: 'i1' },
+        sink: createJSONSink({ write: (line) => lines.push(line) }),
+        loggerProvider: lp,
+        otlpLevel: 'info',
+      });
+
+      const throwingStackErr = new Error('orig failure');
+      Object.defineProperty(throwingStackErr, 'stack', {
+        get() {
+          throw new Error('stack getter exploded');
+        },
+      });
+      Object.defineProperty(throwingStackErr, 'name', {
+        get() {
+          throw new Error('name getter exploded');
+        },
+      });
+
+      expect(() => dualLogger.error('operation failed', { error: throwingStackErr })).not.toThrow();
+
+      expect(lines).toHaveLength(1);
+      const localRecord = JSON.parse(lines[0]!) as Record<string, unknown>;
+      const serializedErr = localRecord['error'] as Record<string, unknown>;
+      expect(serializedErr['name']).toBe('[Unserializable]');
+      expect(serializedErr['message']).toBe('orig failure');
+      expect(serializedErr['stack']).toBe('[Unserializable]');
+
+      const finished = memExp.getFinishedLogRecords();
+      expect(finished).toHaveLength(1);
+      expect(finished[0]!.attributes['exception.message']).toBe('orig failure');
+      expect(finished[0]!.attributes['exception.type']).toBe('[Unserializable]');
+      expect(finished[0]!.attributes['exception.stacktrace']).toBe('[Unserializable]');
+    } finally {
+      await lp.shutdown();
+    }
+  });
+
+  it('shares a consistent event-loop runtime snapshot across multiple MetricReaders regardless of collection order', async () => {
+    const r1 = new ManualMetricReader();
+    const r2 = new ManualMetricReader();
+    const mp = new MeterProvider({ readers: [r1, r2] });
+    const handle = registerRuntimeMetrics(mp.getMeter('runtime-multi-reader'), {
+      sampleIntervalMs: 30,
+    });
+
+    try {
+      // Burn CPU briefly to produce non-zero event loop delay and utilization
+      const start = Date.now();
+      while (Date.now() - start < 40) {
+        // busy loop
+      }
+      // Wait for at least one periodic snapshot tick to record the window
+      await new Promise((resolve) => setTimeout(resolve, 60));
+
+      const extractEventLoop = (res: Awaited<ReturnType<ManualMetricReader['collect']>>) => {
+        const out: Record<string, number> = {};
+        for (const sm of res.resourceMetrics.scopeMetrics) {
+          for (const m of sm.metrics) {
+            if (m.descriptor.name.includes('eventloop')) {
+              out[m.descriptor.name] = Number(m.dataPoints[0]?.value ?? 0);
+            }
+          }
+        }
+        return out;
+      };
+
+      const firstOrderA = extractEventLoop(await r1.collect());
+      const firstOrderB = extractEventLoop(await r2.collect());
+      expect(firstOrderA['process.runtime.nodejs.eventloop.delay.p99']).toBe(
+        firstOrderB['process.runtime.nodejs.eventloop.delay.p99'],
+      );
+      expect(firstOrderA['process.runtime.nodejs.eventloop.utilization']).toBe(
+        firstOrderB['process.runtime.nodejs.eventloop.utilization'],
+      );
+
+      // Reverse collection order in the same window
+      const secondOrderB = extractEventLoop(await r2.collect());
+      const secondOrderA = extractEventLoop(await r1.collect());
+      expect(secondOrderB['process.runtime.nodejs.eventloop.delay.p99']).toBe(
+        secondOrderA['process.runtime.nodejs.eventloop.delay.p99'],
+      );
+      expect(secondOrderB['process.runtime.nodejs.eventloop.utilization']).toBe(
+        secondOrderA['process.runtime.nodejs.eventloop.utilization'],
+      );
+    } finally {
+      handle.stop();
+      await mp.shutdown();
+    }
   });
 });

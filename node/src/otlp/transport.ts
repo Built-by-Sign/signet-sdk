@@ -1,3 +1,4 @@
+import { X509Certificate } from 'node:crypto';
 import { createSecureContext, type SecureContextOptions } from 'node:tls';
 import { credentials, Metadata, type ChannelCredentials } from '@grpc/grpc-js';
 
@@ -6,6 +7,24 @@ export interface Endpoint {
   basePath: string;
   http: boolean;
   secure: boolean;
+}
+
+export interface ResolvedOTLPTransport {
+  endpoint: Endpoint;
+  headers?: Record<string, string>;
+  tls?: TLSConfig;
+}
+
+export type OTLPSignalPath = '/v1/traces' | '/v1/metrics' | '/v1/logs';
+
+export interface OTLPSignalDescriptor {
+  envName: OTLPSignalEnvName;
+  httpPath: OTLPSignalPath;
+}
+
+export interface OTLPExporterFactories<TExporter> {
+  http: (options: ReturnType<typeof buildHTTPExporterOptions>) => TExporter;
+  grpc: (options: ReturnType<typeof buildGRPCExporterOptions>) => TExporter;
 }
 
 export interface TLSConfig {
@@ -131,14 +150,32 @@ function toBuffer(value: Buffer | string): Buffer {
   return Buffer.isBuffer(value) ? Buffer.from(value) : Buffer.from(value, 'utf8');
 }
 
-function validatePEMCertificate(
+const PEM_CERTIFICATE_BLOCK_RE =
+  /-----BEGIN CERTIFICATE-----[\s\S]*?-----END CERTIFICATE-----/g;
+
+/**
+ * Validates that `ca` contains one or more syntactically and cryptographically
+ * parseable PEM X.509 certificate blocks (supporting multi-certificate CA bundles)
+ * and can be loaded into a TLS SecureContext.
+ */
+export function validateCACertificates(
   ca: Buffer | string,
   minVersion?: SecureContextOptions['minVersion'],
 ): void {
   const text = Buffer.isBuffer(ca) ? ca.toString('utf8') : ca;
-  if (!text.includes('-----BEGIN CERTIFICATE-----')) {
+  const blocks = text.match(PEM_CERTIFICATE_BLOCK_RE);
+  if (!blocks || blocks.length === 0) {
     throw new Error('signet: OTLP TLS ca must contain at least one CA certificate');
   }
+
+  for (const block of blocks) {
+    try {
+      new X509Certificate(block);
+    } catch {
+      throw new Error('signet: OTLP TLS ca contains no valid certificates');
+    }
+  }
+
   try {
     createSecureContext({
       ca,
@@ -185,7 +222,7 @@ export function resolveTLS(endpoint: string | undefined, cfg: TLSConfig | undefi
     throw new Error('signet: OTLP TLS ca must contain at least one CA certificate');
   }
 
-  validatePEMCertificate(cfg.ca, cfg.minVersion);
+  validateCACertificates(cfg.ca, cfg.minVersion);
   if (hasCert && hasKey) {
     try {
       createSecureContext({
@@ -380,4 +417,59 @@ export function buildGRPCExporterOptions(
     credentials: channelCredentials,
     ...(metadata !== undefined ? { metadata } : {}),
   };
+}
+
+/**
+ * Resolves and validates OTLP endpoint, explicit headers, and TLS settings once
+ * so multi-signal initialization can share the validated transport configuration
+ * without repeating PEM/X.509 certificate parsing across providers.
+ */
+export function resolveOTLPTransport(
+  otlpEndpoint: string,
+  otlpHeaders?: Record<string, string>,
+  tls?: TLSConfig,
+): ResolvedOTLPTransport {
+  const endpoint = parseEndpoint(otlpEndpoint);
+  const headers = resolveHeaders(otlpHeaders);
+  const resolvedTls = resolveTLS(otlpEndpoint, tls);
+  return {
+    endpoint,
+    ...(headers !== undefined ? { headers } : {}),
+    ...(resolvedTls !== undefined ? { tls: resolvedTls } : {}),
+  };
+}
+
+/**
+ * Creates a signal-specific OTLP HTTP or gRPC exporter from a validated transport
+ * configuration while isolating ambient `OTEL_EXPORTER_OTLP_*_HEADERS` whenever
+ * explicit headers (including `{}`) were provided.
+ */
+export function createOTLPExporter<TExporter>(
+  signal: OTLPSignalDescriptor,
+  transport: ResolvedOTLPTransport,
+  factories: OTLPExporterFactories<TExporter>,
+): TExporter {
+  return withExplicitHeadersEnvIsolation(
+    transport.headers !== undefined,
+    signal.envName,
+    () => {
+      if (transport.endpoint.http) {
+        return factories.http(
+          buildHTTPExporterOptions(
+            transport.endpoint,
+            signal.httpPath,
+            transport.headers,
+            transport.tls,
+          ),
+        );
+      }
+      return factories.grpc(
+        buildGRPCExporterOptions(
+          transport.endpoint,
+          transport.headers,
+          transport.tls,
+        ),
+      );
+    },
+  );
 }

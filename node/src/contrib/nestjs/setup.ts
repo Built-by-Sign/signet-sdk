@@ -16,6 +16,9 @@ import { createNestLogger, type NestLoggerOptions, type NestLoggerService } from
  */
 export interface NestExpressAppLike {
   use(...args: unknown[]): unknown;
+  getHttpAdapter?(): {
+    get?(path: string, handler: (req: IncomingMessage, res: ServerResponse) => unknown): unknown;
+  };
   useLogger?(logger: NestLoggerService): unknown;
   enableShutdownHooks?(): unknown;
   close?(): Promise<void>;
@@ -77,11 +80,69 @@ export interface NestSignetSetupResult {
   disposeSignals: () => void;
 }
 
+function normalizeProbePath(path: string): string {
+  const trimmed = path.trim();
+  if (!trimmed || trimmed === '/') {
+    return '/';
+  }
+  const prefixed = trimmed.startsWith('/') ? trimmed : `/${trimmed}`;
+  return prefixed.replace(/\/+$/, '') || '/';
+}
+
+function extractRequestPathname(req: IncomingMessage & { originalUrl?: string; path?: string }): string {
+  const raw = req.originalUrl ?? req.url ?? req.path ?? '/';
+  const q = raw.indexOf('?');
+  const withoutQuery = q === -1 ? raw : raw.slice(0, q);
+  if (/^https?:\/\//i.test(withoutQuery)) {
+    try {
+      return normalizeProbePath(new URL(withoutQuery).pathname || '/');
+    } catch {
+      return normalizeProbePath(withoutQuery);
+    }
+  }
+  const hash = withoutQuery.indexOf('#');
+  const clean = hash === -1 ? withoutQuery : withoutQuery.slice(0, hash);
+  return normalizeProbePath(clean);
+}
+
+function mountExactGetProbe(
+  app: NestExpressAppLike,
+  rawPath: string,
+  handler: (req: IncomingMessage, res: ServerResponse) => unknown,
+): string {
+  const normalizedPath = normalizeProbePath(rawPath);
+  const adapter = typeof app.getHttpAdapter === 'function' ? app.getHttpAdapter() : undefined;
+  if (adapter && typeof adapter.get === 'function') {
+    adapter.get(normalizedPath, (req: IncomingMessage, res: ServerResponse) => {
+      void handler(req, res);
+    });
+    return normalizedPath;
+  }
+
+  // Fallback when only `app.use(...)` is exposed: check both HTTP method and exact
+  // pathname so subpaths (e.g. `POST /readyz/manage`) and non-GET methods fall through.
+  app.use(
+    (
+      req: IncomingMessage & { originalUrl?: string; path?: string },
+      res: ServerResponse,
+      next?: () => void,
+    ) => {
+      const method = (req.method ?? '').toUpperCase();
+      if (method === 'GET' && extractRequestPathname(req) === normalizedPath) {
+        void handler(req, res);
+        return;
+      }
+      next?.();
+    },
+  );
+  return normalizedPath;
+}
+
 /**
  * One-call helper that wires a Signet instance into a NestJS Express application:
  * 1. Installs the Express `SPAN_KIND_SERVER` tracing/metrics middleware
  * 2. Bridges NestJS logging to Signet (`app.useLogger(...)`)
- * 3. Optionally mounts `/healthz` and `/readyz`
+ * 3. Optionally mounts exact GET `/healthz` and `/readyz` routes
  * 4. Enables shutdown hooks and flushes Signet telemetry on `SIGINT`/`SIGTERM`
  */
 export function setupNestApp(
@@ -112,17 +173,19 @@ export function setupNestApp(
     app.useLogger?.(nestLogger);
   }
 
+  let mountedLivePath = livePath;
+  let mountedReadyPath = readyPath;
   if (mountHealthRoutes) {
     const health = obs.healthHandler();
     const live = health.liveHandler();
     const ready = health.readyHandler();
-    app.use(livePath, (req: IncomingMessage, res: ServerResponse) => live(req, res));
-    app.use(readyPath, (req: IncomingMessage, res: ServerResponse) => void ready(req, res));
+    mountedLivePath = mountExactGetProbe(app, livePath, live);
+    mountedReadyPath = mountExactGetProbe(app, readyPath, ready);
   }
 
   const ignorePaths = [
     ...(expressOpts?.ignorePaths ?? ['/healthz', '/readyz']),
-    ...(mountHealthRoutes ? [livePath, readyPath] : []),
+    ...(mountHealthRoutes ? [mountedLivePath, mountedReadyPath] : []),
   ];
 
   const middleware = createExpressMiddleware({

@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { createSecureContext } from 'node:tls';
 import type { IMetricReader, ViewOptions } from '@opentelemetry/sdk-metrics';
-import type { TLSConfig } from './otlp/transport.js';
+import { validateCACertificates, type TLSConfig } from './otlp/transport.js';
 
 export type LogLevel = 'debug' | 'info' | 'warn' | 'error';
 
@@ -89,6 +89,16 @@ export interface SignetConfig {
    * another SDK such as Sentry v9 registered a context manager earlier).
    */
   forceContextManager?: boolean;
+  /**
+   * When true, replaces any pre-existing global OTel providers (TracerProvider,
+   * MeterProvider, LoggerProvider, and TextMapPropagator) by calling `disable()`
+   * before registration.
+   *
+   * Defaults to `false` so first-time initialization binds directly into existing
+   * proxy tracers without breaking module-level `trace.getTracer()` references,
+   * and does not clobber a host application's pre-registered global OTel providers.
+   */
+  replaceGlobalProviders?: boolean;
 
   metrics?: MetricsConfig;
   tracing?: TracingConfig;
@@ -106,6 +116,7 @@ export interface ResolvedSignetConfig {
   otlpTls?: TLSConfig;
   otlpHeaders?: Record<string, string>;
   forceContextManager?: boolean;
+  replaceGlobalProviders?: boolean;
   metrics: MetricsConfig;
   tracing: TracingConfig;
   logging: LoggingConfig;
@@ -153,9 +164,7 @@ export function tlsConfigFromFiles(
     throw new Error(`signet: read OTLP CA: ${err instanceof Error ? err.message : String(err)}`);
   }
 
-  if (!ca.toString('utf8').includes('-----BEGIN CERTIFICATE-----')) {
-    throw new Error('signet: OTLP CA file contains no valid certificates');
-  }
+  validateCACertificates(ca, 'TLSv1.2');
 
   let cert: Buffer | undefined;
   let key: Buffer | undefined;
@@ -170,17 +179,19 @@ export function tlsConfigFromFiles(
     }
   }
 
-  try {
-    createSecureContext({
-      ca,
-      minVersion: 'TLSv1.2',
-      ...(cert !== undefined ? { cert } : {}),
-      ...(key !== undefined ? { key } : {}),
-    });
-  } catch (err) {
-    throw new Error(
-      `signet: invalid OTLP TLS credentials: ${err instanceof Error ? err.message : String(err)}`,
-    );
+  if (cert !== undefined && key !== undefined) {
+    try {
+      createSecureContext({
+        ca,
+        minVersion: 'TLSv1.2',
+        cert,
+        key,
+      });
+    } catch (err) {
+      throw new Error(
+        `signet: invalid OTLP TLS credentials: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
   }
 
   return {

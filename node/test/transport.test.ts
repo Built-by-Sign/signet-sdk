@@ -1,3 +1,5 @@
+import { writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
   buildGRPCExporterOptions,
@@ -176,6 +178,34 @@ describe('otlp/transport', () => {
       expect(() => tlsConfigFromFiles(certFixture.certFile, '', certFixture.keyFile)).toThrow();
       expect(() => tlsConfigFromFiles(certFixture.keyFile)).toThrow();
       expect(() => tlsConfigFromFiles(`${certFixture.certFile}.missing`)).toThrow();
+    });
+
+    it('rejects PEM-framed corrupt CA inputs and accepts multi-certificate CA bundles', () => {
+      const corruptPem = '-----BEGIN CERTIFICATE-----\ninvalid\n-----END CERTIFICATE-----\n';
+      expect(() => resolveTLS('https://localhost:4318', { ca: corruptPem })).toThrow();
+
+      const corruptFile = join(certFixture.dir, 'corrupt-ca.pem');
+      writeFileSync(corruptFile, corruptPem);
+      expect(() => tlsConfigFromFiles(corruptFile)).toThrow();
+
+      // Multi-certificate bundle where one block is corrupt must also fail
+      const mixedBundle = `${certFixture.certPem.toString('utf8')}\n${corruptPem}`;
+      expect(() => resolveTLS('https://localhost:4318', { ca: mixedBundle })).toThrow();
+
+      // Valid multi-certificate CA bundle (2 certs) succeeds in both resolveTLS and tlsConfigFromFiles
+      const secondCert = createSelfSignedCertFixture();
+      try {
+        const validBundle = `${certFixture.certPem.toString('utf8')}\n${secondCert.certPem.toString('utf8')}`;
+        const resolved = resolveTLS('https://localhost:4318', { ca: validBundle });
+        expect(resolved?.ca).toBe(validBundle);
+
+        const bundleFile = join(certFixture.dir, 'bundle-ca.pem');
+        writeFileSync(bundleFile, validBundle);
+        const fromFile = tlsConfigFromFiles(bundleFile);
+        expect(fromFile.ca).toBeInstanceOf(Buffer);
+      } finally {
+        secondCert.cleanup();
+      }
     });
   });
 });

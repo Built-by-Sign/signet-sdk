@@ -12,12 +12,9 @@ import {
 import { OTLPTraceExporter as OTLPTraceHTTPExporter } from '@opentelemetry/exporter-trace-otlp-proto';
 import { OTLPTraceExporter as OTLPTraceGRPCExporter } from '@opentelemetry/exporter-trace-otlp-grpc';
 import {
-  buildGRPCExporterOptions,
-  buildHTTPExporterOptions,
-  parseEndpoint,
-  resolveHeaders,
-  resolveTLS,
-  withExplicitHeadersEnvIsolation,
+  createOTLPExporter,
+  resolveOTLPTransport,
+  type ResolvedOTLPTransport,
   type TLSConfig,
 } from '../otlp/transport.js';
 
@@ -25,6 +22,8 @@ export interface TracingProviderConfig {
   otlpEndpoint: string;
   otlpHeaders?: Record<string, string>;
   tls?: TLSConfig;
+  /** @internal Pre-validated OTLP transport shared across providers by `init()`. */
+  resolvedTransport?: ResolvedOTLPTransport;
   /** undefined defaults to 1; explicit 0 disables sampling; valid range [0, 1]. */
   sampleRatio?: number;
   /**
@@ -65,20 +64,12 @@ function buildSampler(ratio: number, ignoreRemoteParentSampling: boolean): Sampl
   });
 }
 
-function createExporter(
-  cfg: { otlpEndpoint: string; otlpHeaders?: Record<string, string> },
-  tls: TLSConfig | undefined,
-): SpanExporter {
-  const endpoint = parseEndpoint(cfg.otlpEndpoint);
-  return withExplicitHeadersEnvIsolation(cfg.otlpHeaders !== undefined, 'TRACES', () => {
-    if (endpoint.http) {
-      return new OTLPTraceHTTPExporter(
-        buildHTTPExporterOptions(endpoint, '/v1/traces', cfg.otlpHeaders, tls),
-      );
-    }
-    return new OTLPTraceGRPCExporter(
-      buildGRPCExporterOptions(endpoint, cfg.otlpHeaders, tls),
-    );
+const TRACING_SIGNAL = { envName: 'TRACES', httpPath: '/v1/traces' } as const;
+
+function createExporter(transport: ResolvedOTLPTransport): SpanExporter {
+  return createOTLPExporter<SpanExporter>(TRACING_SIGNAL, transport, {
+    http: (opts) => new OTLPTraceHTTPExporter(opts),
+    grpc: (opts) => new OTLPTraceGRPCExporter(opts),
   });
 }
 
@@ -115,12 +106,9 @@ export function createTracerProviderWithConfig(
     );
   }
 
-  const headers = resolveHeaders(cfg.otlpHeaders);
-  const transport = resolveTLS(cfg.otlpEndpoint, cfg.tls);
-  const exporter = createExporter(
-    { otlpEndpoint: cfg.otlpEndpoint, otlpHeaders: headers },
-    transport,
-  );
+  const resolvedTransport =
+    cfg.resolvedTransport ?? resolveOTLPTransport(cfg.otlpEndpoint, cfg.otlpHeaders, cfg.tls);
+  const exporter = createExporter(resolvedTransport);
 
   const processor = new BatchSpanProcessor({
     exporter,
@@ -139,8 +127,10 @@ export function createTracerProviderWithConfig(
     provider,
     config: {
       otlpEndpoint: cfg.otlpEndpoint,
-      ...(headers !== undefined ? { otlpHeaders: headers } : {}),
-      ...(transport !== undefined ? { tls: transport } : {}),
+      ...(resolvedTransport.headers !== undefined
+        ? { otlpHeaders: resolvedTransport.headers }
+        : {}),
+      ...(resolvedTransport.tls !== undefined ? { tls: resolvedTransport.tls } : {}),
       sampleRatio,
       ignoreRemoteParentSampling,
       batchTimeoutMs,

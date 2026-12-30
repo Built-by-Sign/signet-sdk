@@ -5,6 +5,7 @@ import {
   metrics as otelMetrics,
   propagation as otelPropagation,
   trace as otelTrace,
+  type TextMapPropagator,
 } from '@opentelemetry/api';
 import { AsyncLocalStorageContextManager } from '@opentelemetry/context-async-hooks';
 import {
@@ -32,7 +33,13 @@ import {
 } from './logging/logger.js';
 import { createLoggerProviderWithConfig } from './logging/provider.js';
 import { createMeterProviderWithConfig } from './metrics/provider.js';
-import { cloneTLSConfig, resolveHeaders, resolveTLS } from './otlp/transport.js';
+import {
+  cloneTLSConfig,
+  resolveHeaders,
+  resolveOTLPTransport,
+  resolveTLS,
+  type ResolvedOTLPTransport,
+} from './otlp/transport.js';
 import { buildResource } from './resource.js';
 import { registerRuntimeMetrics } from './runtime/collector.js';
 import { registerHeartbeat } from './runtime/heartbeat.js';
@@ -47,7 +54,7 @@ export interface CloseOptions {
   timeoutMs?: number;
 }
 
-function validateConfig(cfg: ResolvedSignetConfig): void {
+function validateConfig(cfg: ResolvedSignetConfig): ResolvedOTLPTransport | undefined {
   if (!cfg.serviceName) {
     throw new Error('signet: config.serviceName is required');
   }
@@ -58,7 +65,12 @@ function validateConfig(cfg: ResolvedSignetConfig): void {
       }
     }
   }
-  resolveTLS(cfg.otlpEndpoint, cfg.otlpTls);
+  let sharedTransport: ResolvedOTLPTransport | undefined;
+  if (cfg.otlpEndpoint) {
+    sharedTransport = resolveOTLPTransport(cfg.otlpEndpoint, cfg.otlpHeaders, cfg.otlpTls);
+  } else {
+    resolveTLS(cfg.otlpEndpoint, cfg.otlpTls);
+  }
   if (cfg.tracing.enabled && !cfg.otlpEndpoint) {
     throw new Error('signet: config.otlpEndpoint is required when tracing is enabled');
   }
@@ -70,6 +82,7 @@ function validateConfig(cfg: ResolvedSignetConfig): void {
   if (cfg.logging.enabled && !cfg.otlpEndpoint) {
     throw new Error('signet: config.otlpEndpoint is required when logging is enabled');
   }
+  return sharedTransport;
 }
 
 async function runWithTimeout(fn: () => Promise<void>, timeoutMs: number): Promise<void> {
@@ -111,16 +124,110 @@ function shallowCopyConfig(cfg: ResolvedSignetConfig): ResolvedSignetConfig {
   };
 }
 
-function ensureContextManager(force = false): void {
-  if (force) {
-    otelContext.disable();
-  }
+let activeGlobalPropagatorOwner: symbol | undefined;
+
+function ensureContextManager(force = false): CleanupFn | undefined {
   const manager = new AsyncLocalStorageContextManager();
   manager.enable();
-  // Returns false if a global context manager is already installed.
-  if (!otelContext.setGlobalContextManager(manager)) {
-    manager.disable();
+  let registered = otelContext.setGlobalContextManager(manager);
+  if (!registered && force) {
+    otelContext.disable();
+    registered = otelContext.setGlobalContextManager(manager);
   }
+  if (!registered) {
+    manager.disable();
+    return undefined;
+  }
+  return () => {
+    manager.disable();
+  };
+}
+
+function registerGlobalMeterProvider(
+  provider: MeterProvider,
+  replace: boolean,
+): CleanupFn | undefined {
+  let registered = otelMetrics.setGlobalMeterProvider(provider);
+  if (!registered && replace) {
+    otelMetrics.disable();
+    registered = otelMetrics.setGlobalMeterProvider(provider);
+  }
+  if (!registered) {
+    return undefined;
+  }
+  return () => {
+    if (otelMetrics.getMeterProvider() === provider) {
+      otelMetrics.disable();
+    }
+  };
+}
+
+function registerGlobalTracerProvider(
+  provider: TracerProvider,
+  replace: boolean,
+): CleanupFn | undefined {
+  let registered = otelTrace.setGlobalTracerProvider(provider);
+  if (!registered && replace) {
+    otelTrace.disable();
+    registered = otelTrace.setGlobalTracerProvider(provider);
+  }
+  if (!registered) {
+    return undefined;
+  }
+  return () => {
+    const current = otelTrace.getTracerProvider() as {
+      getDelegate?: () => unknown;
+    };
+    const delegate = typeof current.getDelegate === 'function' ? current.getDelegate() : current;
+    if (delegate === provider) {
+      otelTrace.disable();
+    }
+  };
+}
+
+function registerGlobalPropagator(
+  propagator: TextMapPropagator,
+  replace: boolean,
+): CleanupFn | undefined {
+  let registered = otelPropagation.setGlobalPropagator(propagator);
+  if (!registered && replace) {
+    otelPropagation.disable();
+    registered = otelPropagation.setGlobalPropagator(propagator);
+  }
+  if (!registered) {
+    return undefined;
+  }
+  const owner = Symbol('signet.global.propagator');
+  activeGlobalPropagatorOwner = owner;
+  return () => {
+    if (activeGlobalPropagatorOwner === owner) {
+      activeGlobalPropagatorOwner = undefined;
+      otelPropagation.disable();
+    }
+  };
+}
+
+function registerGlobalLoggerProvider(
+  provider: LoggerProvider,
+  replace: boolean,
+): CleanupFn | undefined {
+  let registered = otelLogs.setGlobalLoggerProvider(provider);
+  if (!registered && replace) {
+    otelLogs.disable();
+    registered = otelLogs.setGlobalLoggerProvider(provider);
+  }
+  if (!registered) {
+    return undefined;
+  }
+  return () => {
+    const current = otelLogs.getLoggerProvider() as {
+      getDelegate?: () => unknown;
+    };
+    const delegate = typeof current.getDelegate === 'function' ? current.getDelegate() : current;
+    if (delegate === provider) {
+      otelLogs.disable();
+    }
+  };
 }
 
 /**
@@ -256,12 +363,15 @@ function initWithEnv(input: SignetConfig, env?: NodeJS.ProcessEnv): Signet {
     ...(input.forceContextManager !== undefined
       ? { forceContextManager: input.forceContextManager }
       : {}),
+    ...(input.replaceGlobalProviders !== undefined
+      ? { replaceGlobalProviders: input.replaceGlobalProviders }
+      : {}),
     metrics: { ...(input.metrics ?? {}) } as MetricsConfig,
     tracing: { ...(input.tracing ?? {}) } as TracingConfig,
     logging: { ...(input.logging ?? {}) } as LoggingConfig,
   };
 
-  validateConfig(cfg);
+  const sharedTransport = validateConfig(cfg);
 
   const health = createHealthHandler();
   const cleanups: CleanupFn[] = [];
@@ -292,6 +402,7 @@ function initWithEnv(input: SignetConfig, env?: NodeJS.ProcessEnv): Signet {
         otlpEndpoint: cfg.otlpEndpoint!,
         otlpHeaders: cfg.otlpHeaders,
         tls: cfg.otlpTls,
+        resolvedTransport: sharedTransport,
         exportIntervalMs: cfg.logging.exportIntervalMs,
         maxBatchSize: cfg.logging.maxBatchSize,
         maxQueueSize: cfg.logging.maxQueueSize,
@@ -314,6 +425,7 @@ function initWithEnv(input: SignetConfig, env?: NodeJS.ProcessEnv): Signet {
         otlpEndpoint: cfg.otlpEndpoint,
         otlpHeaders: cfg.otlpHeaders,
         tls: cfg.otlpTls,
+        resolvedTransport: sharedTransport,
         pushIntervalMs: cfg.metrics.pushIntervalMs,
         readers: cfg.metrics.readers,
         views: cfg.metrics.views,
@@ -340,6 +452,7 @@ function initWithEnv(input: SignetConfig, env?: NodeJS.ProcessEnv): Signet {
         otlpEndpoint: cfg.otlpEndpoint!,
         otlpHeaders: cfg.otlpHeaders,
         tls: cfg.otlpTls,
+        resolvedTransport: sharedTransport,
         sampleRatio: cfg.tracing.sampleRatio,
         ignoreRemoteParentSampling: cfg.tracing.ignoreRemoteParentSampling,
         batchTimeoutMs: cfg.tracing.batchTimeoutMs,
@@ -361,26 +474,34 @@ function initWithEnv(input: SignetConfig, env?: NodeJS.ProcessEnv): Signet {
     }
 
     // --- Global registration: only after all enabled providers succeeded ---
+    const replaceGlobals = Boolean(cfg.replaceGlobalProviders);
     ensureContextManager(cfg.forceContextManager);
     if (meterProvider) {
-      otelMetrics.disable();
-      otelMetrics.setGlobalMeterProvider(meterProvider);
+      const cleanupGlobal = registerGlobalMeterProvider(meterProvider, replaceGlobals);
+      if (cleanupGlobal) {
+        cleanups.push(cleanupGlobal);
+      }
     }
     if (tracerProvider) {
-      otelTrace.disable();
-      otelTrace.setGlobalTracerProvider(tracerProvider);
-      otelPropagation.disable();
-      otelPropagation.setGlobalPropagator(
-        cfg.tracing.propagateBaggage
-          ? new CompositePropagator({
-              propagators: [new W3CTraceContextPropagator(), new W3CBaggagePropagator()],
-            })
-          : new W3CTraceContextPropagator(),
-      );
+      const cleanupGlobalTracer = registerGlobalTracerProvider(tracerProvider, replaceGlobals);
+      if (cleanupGlobalTracer) {
+        cleanups.push(cleanupGlobalTracer);
+      }
+      const propagator = cfg.tracing.propagateBaggage
+        ? new CompositePropagator({
+            propagators: [new W3CTraceContextPropagator(), new W3CBaggagePropagator()],
+          })
+        : new W3CTraceContextPropagator();
+      const cleanupGlobalPropagator = registerGlobalPropagator(propagator, replaceGlobals);
+      if (cleanupGlobalPropagator) {
+        cleanups.push(cleanupGlobalPropagator);
+      }
     }
     if (loggerProvider) {
-      otelLogs.disable();
-      otelLogs.setGlobalLoggerProvider(loggerProvider);
+      const cleanupGlobalLogger = registerGlobalLoggerProvider(loggerProvider, replaceGlobals);
+      if (cleanupGlobalLogger) {
+        cleanups.push(cleanupGlobalLogger);
+      }
     }
 
     return new Signet({

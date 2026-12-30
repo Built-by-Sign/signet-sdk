@@ -9,6 +9,18 @@ export interface RuntimeCollectorHandle {
   stop(): void;
 }
 
+export interface RuntimeMetricsOptions {
+  /**
+   * Sampling interval in milliseconds for updating the event-loop delay P99 and
+   * event-loop utilization snapshot. Keeping window resets on a dedicated timer
+   * ensures multiple MetricReaders observe consistent values without resetting
+   * each other's window. Defaults to 1000ms.
+   */
+  sampleIntervalMs?: number;
+}
+
+const DEFAULT_SAMPLE_INTERVAL_MS = 1_000;
+
 /**
  * Registers Node.js runtime observable gauges on the given Meter:
  * - process.runtime.nodejs.mem.heap_used (By)
@@ -18,9 +30,20 @@ export interface RuntimeCollectorHandle {
  * - process.runtime.nodejs.eventloop.delay.p99 (s)
  * - process.runtime.nodejs.eventloop.utilization (1)
  *
- * Call `handle.stop()` during shutdown to disable the event-loop delay monitor.
+ * Call `handle.stop()` during shutdown to stop the sampling timer and disable
+ * the event-loop delay monitor.
  */
-export function registerRuntimeMetrics(meter: Meter): RuntimeCollectorHandle {
+export function registerRuntimeMetrics(
+  meter: Meter,
+  options: RuntimeMetricsOptions = {},
+): RuntimeCollectorHandle {
+  const sampleIntervalMs =
+    options.sampleIntervalMs !== undefined &&
+    Number.isFinite(options.sampleIntervalMs) &&
+    options.sampleIntervalMs > 0
+      ? options.sampleIntervalMs
+      : DEFAULT_SAMPLE_INTERVAL_MS;
+
   const heapUsed = meter.createObservableGauge('process.runtime.nodejs.mem.heap_used', {
     description: 'Bytes of used V8 heap memory',
     unit: 'By',
@@ -55,6 +78,24 @@ export function registerRuntimeMetrics(meter: Meter): RuntimeCollectorHandle {
   const delayMonitor = monitorEventLoopDelay({ resolution: 20 });
   delayMonitor.enable();
   let lastElu: EventLoopUtilization = performance.eventLoopUtilization();
+  let snapshotDelayP99Sec = 0;
+  let snapshotElu = 0;
+  let hasSnapshot = false;
+
+  const sampleEventLoop = () => {
+    const p99Ns = delayMonitor.percentile(99);
+    snapshotDelayP99Sec = Number.isFinite(p99Ns) && p99Ns >= 0 ? p99Ns / 1e9 : 0;
+    delayMonitor.reset();
+
+    const currentElu = performance.eventLoopUtilization();
+    const deltaElu = performance.eventLoopUtilization(currentElu, lastElu);
+    lastElu = currentElu;
+    snapshotElu = Number.isFinite(deltaElu.utilization) ? deltaElu.utilization : 0;
+    hasSnapshot = true;
+  };
+
+  const sampleTimer = setInterval(sampleEventLoop, sampleIntervalMs);
+  sampleTimer.unref?.();
 
   const callback = (result: {
     observe: (instrument: typeof heapUsed, value: number) => void;
@@ -65,18 +106,22 @@ export function registerRuntimeMetrics(meter: Meter): RuntimeCollectorHandle {
     result.observe(rss, mem.rss);
     result.observe(external, mem.external);
 
-    const p99Ns = delayMonitor.percentile(99);
-    const p99Sec = Number.isFinite(p99Ns) && p99Ns >= 0 ? p99Ns / 1e9 : 0;
-    result.observe(eventLoopDelayP99, p99Sec);
-    delayMonitor.reset();
+    // If a reader collects before the first timer tick has fired, read a
+    // non-destructive preview from the current window without resetting it so
+    // multiple readers collecting in the same initial window still agree.
+    if (!hasSnapshot) {
+      const p99Ns = delayMonitor.percentile(99);
+      const previewP99Sec = Number.isFinite(p99Ns) && p99Ns >= 0 ? p99Ns / 1e9 : 0;
+      const currentElu = performance.eventLoopUtilization();
+      const deltaElu = performance.eventLoopUtilization(currentElu, lastElu);
+      const previewElu = Number.isFinite(deltaElu.utilization) ? deltaElu.utilization : 0;
+      result.observe(eventLoopDelayP99, previewP99Sec);
+      result.observe(eventLoopUtilization, previewElu);
+      return;
+    }
 
-    const currentElu = performance.eventLoopUtilization();
-    const deltaElu = performance.eventLoopUtilization(currentElu, lastElu);
-    lastElu = currentElu;
-    result.observe(
-      eventLoopUtilization,
-      Number.isFinite(deltaElu.utilization) ? deltaElu.utilization : 0,
-    );
+    result.observe(eventLoopDelayP99, snapshotDelayP99Sec);
+    result.observe(eventLoopUtilization, snapshotElu);
   };
 
   meter.addBatchObservableCallback(callback, [
@@ -95,6 +140,7 @@ export function registerRuntimeMetrics(meter: Meter): RuntimeCollectorHandle {
         return;
       }
       stopped = true;
+      clearInterval(sampleTimer);
       meter.removeBatchObservableCallback(callback, [
         heapUsed,
         heapTotal,

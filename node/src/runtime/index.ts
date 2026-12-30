@@ -1,5 +1,6 @@
 export {
   type RuntimeCollectorHandle,
+  type RuntimeMetricsOptions,
   registerRuntimeMetrics,
 } from './collector.js';
 export {

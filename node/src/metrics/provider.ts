@@ -9,12 +9,11 @@ import {
 import { OTLPMetricExporter as OTLPMetricHTTPExporter } from '@opentelemetry/exporter-metrics-otlp-proto';
 import { OTLPMetricExporter as OTLPMetricGRPCExporter } from '@opentelemetry/exporter-metrics-otlp-grpc';
 import {
-  buildGRPCExporterOptions,
-  buildHTTPExporterOptions,
-  parseEndpoint,
+  createOTLPExporter,
   resolveHeaders,
+  resolveOTLPTransport,
   resolveTLS,
-  withExplicitHeadersEnvIsolation,
+  type ResolvedOTLPTransport,
   type TLSConfig,
 } from '../otlp/transport.js';
 
@@ -22,6 +21,8 @@ export interface MetricsProviderConfig {
   otlpEndpoint?: string;
   otlpHeaders?: Record<string, string>;
   tls?: TLSConfig;
+  /** @internal Pre-validated OTLP transport shared across providers by `init()`. */
+  resolvedTransport?: ResolvedOTLPTransport;
   /** PeriodicReader interval in ms; 0/undefined defaults to 15000ms, negatives rejected. */
   pushIntervalMs?: number;
   /** Explicit readers in addition to any OTLP reader. */
@@ -39,20 +40,12 @@ export interface ResolvedMetricsProviderConfig {
   views?: ViewOptions[];
 }
 
-function createExporter(
-  cfg: { otlpEndpoint: string; otlpHeaders?: Record<string, string> },
-  tls: TLSConfig | undefined,
-): PushMetricExporter {
-  const endpoint = parseEndpoint(cfg.otlpEndpoint);
-  return withExplicitHeadersEnvIsolation(cfg.otlpHeaders !== undefined, 'METRICS', () => {
-    if (endpoint.http) {
-      return new OTLPMetricHTTPExporter(
-        buildHTTPExporterOptions(endpoint, '/v1/metrics', cfg.otlpHeaders, tls),
-      );
-    }
-    return new OTLPMetricGRPCExporter(
-      buildGRPCExporterOptions(endpoint, cfg.otlpHeaders, tls),
-    );
+const METRICS_SIGNAL = { envName: 'METRICS', httpPath: '/v1/metrics' } as const;
+
+function createExporter(transport: ResolvedOTLPTransport): PushMetricExporter {
+  return createOTLPExporter<PushMetricExporter>(METRICS_SIGNAL, transport, {
+    http: (opts) => new OTLPMetricHTTPExporter(opts),
+    grpc: (opts) => new OTLPMetricGRPCExporter(opts),
   });
 }
 
@@ -85,15 +78,15 @@ export function createMeterProviderWithConfig(
     }
   }
 
-  const headers = resolveHeaders(cfg.otlpHeaders);
-  const transport = resolveTLS(cfg.otlpEndpoint, cfg.tls);
+  const resolvedTransport = cfg.otlpEndpoint
+    ? (cfg.resolvedTransport ?? resolveOTLPTransport(cfg.otlpEndpoint, cfg.otlpHeaders, cfg.tls))
+    : undefined;
+  const headers = resolvedTransport ? resolvedTransport.headers : resolveHeaders(cfg.otlpHeaders);
+  const tls = resolvedTransport ? resolvedTransport.tls : resolveTLS(cfg.otlpEndpoint, cfg.tls);
 
   const readers: IMetricReader[] = [...explicitReaders];
-  if (cfg.otlpEndpoint) {
-    const exporter = createExporter(
-      { otlpEndpoint: cfg.otlpEndpoint, otlpHeaders: headers },
-      transport,
-    );
+  if (resolvedTransport) {
+    const exporter = createExporter(resolvedTransport);
     readers.push(
       new PeriodicExportingMetricReader({
         exporter,
@@ -113,7 +106,7 @@ export function createMeterProviderWithConfig(
     config: {
       ...(cfg.otlpEndpoint !== undefined ? { otlpEndpoint: cfg.otlpEndpoint } : {}),
       ...(headers !== undefined ? { otlpHeaders: headers } : {}),
-      ...(transport !== undefined ? { tls: transport } : {}),
+      ...(tls !== undefined ? { tls } : {}),
       pushIntervalMs,
       ...(cfg.readers !== undefined ? { readers: [...cfg.readers] } : {}),
       ...(cfg.views !== undefined ? { views: [...cfg.views] } : {}),

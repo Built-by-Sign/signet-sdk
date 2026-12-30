@@ -78,15 +78,71 @@ export interface CreateLoggerOptions {
 
 const MAX_SANITIZE_DEPTH = 16;
 
+function safeReadErrorStringField(
+  err: Error,
+  field: 'name' | 'message' | 'stack',
+  fallback: string,
+): { value: string; failed: boolean } {
+  try {
+    const raw = (err as unknown as Record<string, unknown>)[field];
+    if (raw === undefined || raw === null) {
+      return { value: '', failed: false };
+    }
+    return { value: typeof raw === 'string' ? raw : String(raw), failed: false };
+  } catch {
+    return { value: fallback, failed: true };
+  }
+}
+
+function toSafeOtlpException(err: Error): {
+  exception: Error | { name: string; message: string; stack?: string; code?: string | number };
+} {
+  // Check whether `name`, `message`, `stack`, and `code` can be read safely.
+  // If any getter throws or returns a non-string, return a plain snapshot object
+  // (which `@opentelemetry/sdk-logs` accepts as `Exception`) so downstream OTLP
+  // emission never invokes the throwing getter a second time.
+  const name = safeReadErrorStringField(err, 'name', '[Unserializable]');
+  const message = safeReadErrorStringField(err, 'message', '[Unserializable]');
+  const stack = safeReadErrorStringField(err, 'stack', '[Unserializable]');
+
+  let codeFailed = false;
+  let codeValue: string | number | undefined;
+  try {
+    const rawCode = (err as { code?: unknown }).code;
+    if (typeof rawCode === 'string' || typeof rawCode === 'number') {
+      codeValue = rawCode;
+    }
+  } catch {
+    codeFailed = true;
+  }
+
+  if (!name.failed && !message.failed && !stack.failed && !codeFailed) {
+    return { exception: err };
+  }
+
+  return {
+    exception: {
+      name: name.value || 'Error',
+      message: message.value,
+      ...(stack.value ? { stack: stack.value } : {}),
+      ...(codeValue !== undefined ? { code: codeValue } : {}),
+    },
+  };
+}
+
 function serializeError(
   err: Error,
   seen: WeakSet<object>,
   depth: number,
 ): Record<string, unknown> {
+  const name = safeReadErrorStringField(err, 'name', '[Unserializable]');
+  const message = safeReadErrorStringField(err, 'message', '[Unserializable]');
+  const stack = safeReadErrorStringField(err, 'stack', '[Unserializable]');
+
   const out: Record<string, unknown> = {
-    name: err.name,
-    message: err.message,
-    ...(err.stack ? { stack: err.stack } : {}),
+    name: name.value || 'Error',
+    message: message.value,
+    ...(stack.value ? { stack: stack.value } : {}),
   };
   try {
     const code = (err as { code?: unknown }).code;
@@ -364,10 +420,15 @@ class DefaultSignetLogger implements SignetLogger {
     if (otlpEnabled && this.otelLogger) {
       const severity = LEVEL_SEVERITY[level];
       let otlpAttrs = userAttrs;
+      let safeException:
+        | Error
+        | { name: string; message: string; stack?: string; code?: string | number }
+        | undefined;
       if (rawException !== undefined) {
         // Avoid duplicating the full stack trace in both `error` and OTel `exception.*` attributes.
         otlpAttrs = { ...userAttrs };
         delete otlpAttrs[KEY_ERROR];
+        safeException = toSafeOtlpException(rawException).exception;
       }
       this.otelLogger.emit({
         timestamp: now,
@@ -375,7 +436,7 @@ class DefaultSignetLogger implements SignetLogger {
         severityText: severity.severityText,
         body: message,
         attributes: otlpAttrs as Record<string, AnyValue>,
-        ...(rawException !== undefined ? { exception: rawException } : {}),
+        ...(safeException !== undefined ? { exception: safeException } : {}),
         context: activeCtx,
       });
     }
