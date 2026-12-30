@@ -1,0 +1,17 @@
+export {
+  type Endpoint,
+  type TLSConfig,
+  type ResolvedOTLPTransport,
+  type OTLPSignalEnvName,
+  type OTLPSignalPath,
+  type OTLPSignalDescriptor,
+  type OTLPExporterFactories,
+  parseEndpoint,
+  cloneTLSConfig,
+  resolveTLS,
+  resolveHeaders,
+  resolveOTLPTransport,
+  createOTLPExporter,
+  buildHTTPExporterOptions,
+  buildGRPCExporterOptions,
+} from './transport.js';

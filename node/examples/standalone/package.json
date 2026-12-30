@@ -1,0 +1,14 @@
+{
+  "name": "signet-node-standalone-example",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "tsx src/index.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@built-by-sign/signet-sdk": "workspace:*",
+    "@opentelemetry/api": "^1.10.0"
+  }
+}

@@ -1,0 +1,164 @@
+{
+  "name": "@built-by-sign/signet-sdk",
+  "version": "0.1.0",
+  "description": "Signet OpenTelemetry observability SDK for Node.js and TypeScript",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=22.15.0"
+  },
+  "sideEffects": false,
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "main": "./dist/index.cjs",
+  "module": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "typesVersions": {
+    "*": {
+      "otlp": ["./dist/otlp/index.d.ts"],
+      "tracing": ["./dist/tracing/index.d.ts"],
+      "metrics": ["./dist/metrics/index.d.ts"],
+      "logging": ["./dist/logging/index.d.ts"],
+      "runtime": ["./dist/runtime/index.d.ts"],
+      "health": ["./dist/health/index.d.ts"],
+      "observable": ["./dist/observable/index.d.ts"],
+      "contrib/express": ["./dist/contrib/express/index.d.ts"],
+      "contrib/nestjs": ["./dist/contrib/nestjs/index.d.ts"]
+    }
+  },
+  "exports": {
+    ".": {
+      "import": {
+        "types": "./dist/index.d.ts",
+        "default": "./dist/index.js"
+      },
+      "require": {
+        "types": "./dist/index.d.cts",
+        "default": "./dist/index.cjs"
+      }
+    },
+    "./otlp": {
+      "import": {
+        "types": "./dist/otlp/index.d.ts",
+        "default": "./dist/otlp/index.js"
+      },
+      "require": {
+        "types": "./dist/otlp/index.d.cts",
+        "default": "./dist/otlp/index.cjs"
+      }
+    },
+    "./tracing": {
+      "import": {
+        "types": "./dist/tracing/index.d.ts",
+        "default": "./dist/tracing/index.js"
+      },
+      "require": {
+        "types": "./dist/tracing/index.d.cts",
+        "default": "./dist/tracing/index.cjs"
+      }
+    },
+    "./metrics": {
+      "import": {
+        "types": "./dist/metrics/index.d.ts",
+        "default": "./dist/metrics/index.js"
+      },
+      "require": {
+        "types": "./dist/metrics/index.d.cts",
+        "default": "./dist/metrics/index.cjs"
+      }
+    },
+    "./logging": {
+      "import": {
+        "types": "./dist/logging/index.d.ts",
+        "default": "./dist/logging/index.js"
+      },
+      "require": {
+        "types": "./dist/logging/index.d.cts",
+        "default": "./dist/logging/index.cjs"
+      }
+    },
+    "./runtime": {
+      "import": {
+        "types": "./dist/runtime/index.d.ts",
+        "default": "./dist/runtime/index.js"
+      },
+      "require": {
+        "types": "./dist/runtime/index.d.cts",
+        "default": "./dist/runtime/index.cjs"
+      }
+    },
+    "./health": {
+      "import": {
+        "types": "./dist/health/index.d.ts",
+        "default": "./dist/health/index.js"
+      },
+      "require": {
+        "types": "./dist/health/index.d.cts",
+        "default": "./dist/health/index.cjs"
+      }
+    },
+    "./observable": {
+      "import": {
+        "types": "./dist/observable/index.d.ts",
+        "default": "./dist/observable/index.js"
+      },
+      "require": {
+        "types": "./dist/observable/index.d.cts",
+        "default": "./dist/observable/index.cjs"
+      }
+    },
+    "./contrib/express": {
+      "import": {
+        "types": "./dist/contrib/express/index.d.ts",
+        "default": "./dist/contrib/express/index.js"
+      },
+      "require": {
+        "types": "./dist/contrib/express/index.d.cts",
+        "default": "./dist/contrib/express/index.cjs"
+      }
+    },
+    "./contrib/nestjs": {
+      "import": {
+        "types": "./dist/contrib/nestjs/index.d.ts",
+        "default": "./dist/contrib/nestjs/index.js"
+      },
+      "require": {
+        "types": "./dist/contrib/nestjs/index.d.cts",
+        "default": "./dist/contrib/nestjs/index.cjs"
+      }
+    }
+  },
+  "scripts": {
+    "build": "tsup",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "clean": "rm -rf dist"
+  },
+  "dependencies": {
+    "@grpc/grpc-js": "^1.14.7",
+    "@opentelemetry/api": "^1.10.0",
+    "@opentelemetry/context-async-hooks": "^3.2.0",
+    "@opentelemetry/core": "^3.2.0",
+    "@opentelemetry/exporter-logs-otlp-grpc": "^0.303.0",
+    "@opentelemetry/exporter-logs-otlp-proto": "^0.303.0",
+    "@opentelemetry/exporter-metrics-otlp-grpc": "^0.303.0",
+    "@opentelemetry/exporter-metrics-otlp-proto": "^0.303.0",
+    "@opentelemetry/exporter-trace-otlp-grpc": "^0.303.0",
+    "@opentelemetry/exporter-trace-otlp-proto": "^0.303.0",
+    "@opentelemetry/resources": "^3.2.0",
+    "@opentelemetry/sdk-logs": "^3.2.0",
+    "@opentelemetry/sdk-metrics": "^3.2.0",
+    "@opentelemetry/sdk-trace": "^3.2.0",
+    "@opentelemetry/semantic-conventions": "^1.45.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "tsup": "^9.0.0",
+    "tsx": "^4.23.16",
+    "typescript": "^5.8.0",
+    "vitest": "^3.2.0"
+  }
+}
