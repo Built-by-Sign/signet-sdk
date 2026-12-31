@@ -21,7 +21,7 @@ type Config struct {
 	Environment    string // "production", "staging", "development"
 
 	OTLPEndpoint string            // shared OTLP URL: grpc://, grpcs://, http://, or https://
-	OTLPTLS      *tls.Config       // required for TLS schemes, with non-empty RootCAs; optional client certificate
+	OTLPTLS      *tls.Config       // optional for TLS schemes (nil uses system root CAs with TLS 1.2+)
 	OTLPHeaders  map[string]string // nil inherits exporter environment headers; non-nil replaces them
 
 	Metrics MetricsConfig // Enabled defaults to false

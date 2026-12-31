@@ -28,7 +28,8 @@ export interface OTLPExporterFactories<TExporter> {
 }
 
 export interface TLSConfig {
-  ca: Buffer | string;
+  /** Optional custom CA bundle. When omitted on https/grpcs, the system root CAs are used. */
+  ca?: Buffer | string;
   cert?: Buffer | string;
   key?: Buffer | string;
   /**
@@ -131,7 +132,9 @@ export function parseEndpoint(raw: string): Endpoint {
 
 export function cloneTLSConfig(cfg: TLSConfig): TLSConfig {
   return {
-    ca: Buffer.isBuffer(cfg.ca) ? Buffer.from(cfg.ca) : cfg.ca,
+    ...(cfg.ca !== undefined
+      ? { ca: Buffer.isBuffer(cfg.ca) ? Buffer.from(cfg.ca) : cfg.ca }
+      : {}),
     ...(cfg.cert !== undefined
       ? { cert: Buffer.isBuffer(cfg.cert) ? Buffer.from(cfg.cert) : cfg.cert }
       : {}),
@@ -202,8 +205,9 @@ export function resolveTLS(endpoint: string | undefined, cfg: TLSConfig | undefi
     return undefined;
   }
 
+  // Secure scheme without explicit TLSConfig uses system root CAs with TLSv1.2+.
   if (cfg === undefined) {
-    throw new Error('signet: TLS endpoint requires an OTLP TLS config');
+    return { minVersion: 'TLSv1.2' };
   }
 
   if (!parsed.http && cfg.servername !== undefined && cfg.servername !== '') {
@@ -218,15 +222,17 @@ export function resolveTLS(endpoint: string | undefined, cfg: TLSConfig | undefi
     throw new Error('signet: OTLP TLS cert and key must be supplied together');
   }
 
-  if (!cfg.ca || cfg.ca.length === 0) {
-    throw new Error('signet: OTLP TLS ca must contain at least one CA certificate');
+  if (cfg.ca !== undefined) {
+    if (cfg.ca.length === 0) {
+      throw new Error('signet: OTLP TLS ca must contain at least one CA certificate');
+    }
+    validateCACertificates(cfg.ca, cfg.minVersion);
   }
 
-  validateCACertificates(cfg.ca, cfg.minVersion);
   if (hasCert && hasKey) {
     try {
       createSecureContext({
-        ca: cfg.ca,
+        ...(cfg.ca !== undefined ? { ca: cfg.ca } : {}),
         cert: cfg.cert,
         key: cfg.key,
         minVersion: cfg.minVersion ?? 'TLSv1.2',
@@ -236,7 +242,11 @@ export function resolveTLS(endpoint: string | undefined, cfg: TLSConfig | undefi
     }
   }
 
-  return cloneTLSConfig(cfg);
+  const cloned = cloneTLSConfig(cfg);
+  if (cloned.minVersion === undefined) {
+    cloned.minVersion = 'TLSv1.2';
+  }
+  return cloned;
 }
 
 /**
@@ -318,8 +328,8 @@ export function buildHTTPExporterOptions(
   if (tls !== undefined) {
     opts.httpAgentOptions = {
       keepAlive: true,
-      ca: tls.ca,
       minVersion: tls.minVersion ?? 'TLSv1.2',
+      ...(tls.ca !== undefined ? { ca: tls.ca } : {}),
       ...(tls.cert !== undefined ? { cert: tls.cert } : {}),
       ...(tls.key !== undefined ? { key: tls.key } : {}),
       ...(tls.servername !== undefined ? { servername: tls.servername } : {}),
@@ -384,23 +394,23 @@ export function buildGRPCExporterOptions(
 } {
   const url = `${endpoint.secure ? 'https' : 'http'}://${endpoint.host}`;
   let channelCredentials: ChannelCredentials;
-  if (tls === undefined) {
+  if (!endpoint.secure) {
     channelCredentials = credentials.createInsecure();
   } else {
-    if (tls.servername !== undefined && tls.servername !== '') {
+    if (tls?.servername !== undefined && tls.servername !== '') {
       throw new Error(
         'signet: OTLP TLS servername is not supported for gRPC endpoints; use https:// or connect via the certificate hostname',
       );
     }
     const secureContext = createSecureContext({
-      ca: toBuffer(tls.ca),
-      minVersion: tls.minVersion ?? 'TLSv1.2',
-      ...(tls.cert !== undefined ? { cert: toBuffer(tls.cert) } : {}),
-      ...(tls.key !== undefined ? { key: toBuffer(tls.key) } : {}),
+      minVersion: tls?.minVersion ?? 'TLSv1.2',
+      ...(tls?.ca !== undefined ? { ca: toBuffer(tls.ca) } : {}),
+      ...(tls?.cert !== undefined ? { cert: toBuffer(tls.cert) } : {}),
+      ...(tls?.key !== undefined ? { key: toBuffer(tls.key) } : {}),
     });
     channelCredentials = credentials.createFromSecureContext(
       secureContext,
-      tls.rejectUnauthorized === false ? { rejectUnauthorized: false } : undefined,
+      tls?.rejectUnauthorized === false ? { rejectUnauthorized: false } : undefined,
     );
   }
 

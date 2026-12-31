@@ -8,8 +8,12 @@ export {
   type SignetConfig,
   type ResolvedSignetConfig,
   type TLSFileOptions,
+  type TLSPemOptions,
+  type ParsedSignetDSN,
   type ConfigFromEnvOverrides,
   tlsConfigFromFiles,
+  tlsConfigFromPEM,
+  parseDSN,
   configFromEnv,
 } from './config.js';
 export { buildResource } from './resource.js';

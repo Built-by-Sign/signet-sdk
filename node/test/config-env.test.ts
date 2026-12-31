@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { MetricReader } from '@opentelemetry/sdk-metrics';
-import { configFromEnv } from '../src/config.js';
+import { configFromEnv, parseDSN } from '../src/config.js';
 import { buildResource } from '../src/resource.js';
 import { initFromEnv } from '../src/signet.js';
 import { createSelfSignedCertFixture, type SelfSignedCertFixture } from './helpers.js';
@@ -160,17 +160,224 @@ describe('configFromEnv & K8s resource attributes', () => {
     expect(cfg.logging?.level).toBe('warn');
   });
 
-  it('rejects client TLS env vars when CA certificate env var is missing', () => {
+  it('supports mTLS client credentials with system CA when CA env var is omitted', () => {
+    const fileCfg = configFromEnv(
+      { serviceName: 'mtls-system-ca-file' },
+      {
+        OTEL_ENDPOINT: 'grpcs://collector.internal:4317',
+        OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE: certFixture.certFile,
+        OTEL_EXPORTER_OTLP_CLIENT_KEY: certFixture.keyFile,
+      },
+    );
+    expect(fileCfg.otlpTls?.ca).toBeUndefined();
+    expect(fileCfg.otlpTls?.cert).toBeInstanceOf(Buffer);
+    expect(fileCfg.otlpTls?.key).toBeInstanceOf(Buffer);
+
+    const inlineCfg = configFromEnv(
+      { serviceName: 'mtls-system-ca-inline' },
+      {
+        OTEL_ENDPOINT: 'https://collector.internal:4318',
+        SIGNET_OTLP_CLIENT_CERT: certFixture.certPem.toString('utf8'),
+        SIGNET_OTLP_CLIENT_KEY: certFixture.keyPem.toString('utf8'),
+      },
+    );
+    expect(inlineCfg.otlpTls?.ca).toBeUndefined();
+    expect(inlineCfg.otlpTls?.cert).toBeInstanceOf(Buffer);
+    expect(inlineCfg.otlpTls?.key).toBeInstanceOf(Buffer);
+  });
+
+  it('parses SIGNET_DSN across public HTTPS, self-signed insecure, custom header, and plaintext agent modes', () => {
+    // 1. Public HTTPS with Bearer token (system CA)
+    const pub = parseDSN('https://sk-live-123@otlp.signet.xyz/otlp?env=production&sample=0.5&log_level=warn');
+    expect(pub.otlpEndpoint).toBe('https://otlp.signet.xyz/otlp');
+    expect(pub.otlpHeaders).toEqual({ Authorization: 'Bearer sk-live-123' });
+    expect(pub.otlpTls).toBeUndefined();
+    expect(pub.environment).toBe('production');
+    expect(pub.sampleRatio).toBe(0.5);
+    expect(pub.logLevel).toBe('warn');
+
+    // 2. Internal self-signed HTTPS with insecure=1
+    const internal = parseDSN('https://sk-internal@10.0.1.5:4318?insecure=1&env=staging');
+    expect(internal.otlpEndpoint).toBe('https://10.0.1.5:4318');
+    expect(internal.otlpHeaders).toEqual({ Authorization: 'Bearer sk-internal' });
+    expect(internal.otlpTls).toEqual({ minVersion: 'TLSv1.2', rejectUnauthorized: false });
+    expect(internal.environment).toBe('staging');
+
+    // 3. Custom auth header via header:value@host
+    const customHeader = parseDSN('https://x-api-key:my-secret@otlp.signet.xyz');
+    expect(customHeader.otlpEndpoint).toBe('https://otlp.signet.xyz');
+    expect(customHeader.otlpHeaders).toEqual({ 'x-api-key': 'my-secret' });
+
+    // 4. Local plaintext Agent with logs=0
+    const agent = parseDSN('http://127.0.0.1:14318?env=staging&logs=0&metrics=1&traces=1');
+    expect(agent.otlpEndpoint).toBe('http://127.0.0.1:14318');
+    expect(agent.otlpHeaders).toBeUndefined();
+    expect(agent.otlpTls).toBeUndefined();
+    expect(agent.loggingEnabled).toBe(false);
+    expect(agent.metricsEnabled).toBe(true);
+    expect(agent.tracingEnabled).toBe(true);
+
+    // 5. Base64url CA inside DSN
+    const b64urlCa = certFixture.certPem
+      .toString('base64')
+      .replace(/\+/g, '-')
+      .replace(/\//g, '_')
+      .replace(/=+$/g, '');
+    const withCa = parseDSN(`grpcs://tok@collector.internal:4317?ca=${b64urlCa}`);
+    expect(withCa.otlpEndpoint).toBe('grpcs://collector.internal:4317');
+    expect(withCa.otlpTls?.ca).toBeInstanceOf(Buffer);
+  });
+
+  it('integrates SIGNET_DSN into configFromEnv and rejects invalid DSNs without leaking secrets', () => {
+    const cfg = configFromEnv(
+      { serviceName: 'dsn-svc' },
+      {
+        SIGNET_DSN: 'https://secret-tok@10.0.1.5:4318?insecure=1&env=staging&logs=0',
+      },
+    );
+    expect(cfg.otlpEndpoint).toBe('https://10.0.1.5:4318');
+    expect(cfg.otlpHeaders).toEqual({ Authorization: 'Bearer secret-tok' });
+    expect(cfg.otlpTls).toEqual({ minVersion: 'TLSv1.2', rejectUnauthorized: false });
+    expect(cfg.environment).toBe('staging');
+    expect(cfg.logging?.enabled).toBe(false);
+    expect(cfg.metrics?.enabled).toBe(true);
+    expect(cfg.tracing?.enabled).toBe(true);
+
+    // Explicit env vars override DSN query settings
+    const overridden = configFromEnv(
+      { serviceName: 'dsn-override' },
+      {
+        SIGNET_DSN: 'https://dsn-tok@otlp.signet.xyz?env=staging&logs=0',
+        OTEL_ENVIRONMENT: 'production',
+        SIGNET_LOGGING_ENABLED: 'true',
+        SIGNET_OTLP_API_KEY: 'override-tok',
+      },
+    );
+    expect(overridden.environment).toBe('production');
+    expect(overridden.logging?.enabled).toBe(true);
+    expect(overridden.otlpHeaders).toEqual({ Authorization: 'Bearer override-tok' });
+
+    // Unsupported parameter (e.g. ns) or TLS param on plaintext fails without leaking token
+    let errMsg = '';
+    try {
+      parseDSN('https://super-secret-token@otlp.signet.xyz?ns=prod');
+    } catch (err) {
+      errMsg = err instanceof Error ? err.message : String(err);
+    }
+    expect(errMsg).toContain('unsupported DSN parameter "ns"');
+    expect(errMsg).not.toContain('super-secret-token');
+
+    expect(() => parseDSN('http://127.0.0.1:14318?insecure=1')).toThrow(/https:\/\/ or grpcs:\/\//);
+    expect(() => parseDSN('grpc://tok@collector:4317/bad/path')).toThrow(/must not contain a path/);
+  });
+
+  it('loads inline PEM, escaped single-line PEM, and base64 PEM from SIGNET_OTLP_* env vars', () => {
+    const rawCert = certFixture.certPem.toString('utf8');
+    const rawKey = certFixture.keyPem.toString('utf8');
+    const escapedCert = rawCert.replace(/\r?\n/g, '\\n');
+    const escapedKey = rawKey.replace(/\r?\n/g, '\\n');
+    const base64Cert = Buffer.from(rawCert, 'utf8').toString('base64');
+    const base64Key = Buffer.from(rawKey, 'utf8').toString('base64');
+
+    const rawCfg = configFromEnv(
+      { serviceName: 'inline-raw' },
+      {
+        OTEL_ENDPOINT: 'https://collector.internal:4318',
+        SIGNET_OTLP_CA_CERT: rawCert,
+      },
+    );
+    expect(rawCfg.otlpTls?.ca).toBeInstanceOf(Buffer);
+    expect(rawCfg.otlpTls?.cert).toBeUndefined();
+    expect(rawCfg.otlpTls?.key).toBeUndefined();
+
+    const escapedCfg = configFromEnv(
+      { serviceName: 'inline-escaped' },
+      {
+        OTEL_ENDPOINT: 'grpcs://collector.internal:4317',
+        SIGNET_OTLP_CA_CERT: escapedCert,
+        SIGNET_OTLP_CLIENT_CERT: escapedCert,
+        SIGNET_OTLP_CLIENT_KEY: escapedKey,
+      },
+    );
+    expect((escapedCfg.otlpTls?.ca as Buffer).toString('utf8')).toContain('-----BEGIN CERTIFICATE-----\n');
+    expect(escapedCfg.otlpTls?.cert).toBeInstanceOf(Buffer);
+    expect(escapedCfg.otlpTls?.key).toBeInstanceOf(Buffer);
+
+    const base64Cfg = configFromEnv(
+      { serviceName: 'inline-b64' },
+      {
+        OTEL_ENDPOINT: 'https://collector.internal:4318',
+        SIGNET_OTLP_CA_CERT: base64Cert,
+        SIGNET_OTLP_CLIENT_CERT: base64Cert,
+        SIGNET_OTLP_CLIENT_KEY: base64Key,
+      },
+    );
+    expect((base64Cfg.otlpTls?.ca as Buffer).toString('utf8')).toContain('-----BEGIN CERTIFICATE-----');
+    expect(base64Cfg.otlpTls?.cert).toBeInstanceOf(Buffer);
+    expect(base64Cfg.otlpTls?.key).toBeInstanceOf(Buffer);
+  });
+
+  it('prefers inline SIGNET_OTLP_* env vars over file paths and allows mixed CA file + inline mTLS', () => {
+    const rawCert = certFixture.certPem.toString('utf8');
+    const rawKey = certFixture.keyPem.toString('utf8');
+
+    // Inline CA wins over a non-existent file path
+    const inlineWins = configFromEnv(
+      { serviceName: 'inline-precedence' },
+      {
+        OTEL_ENDPOINT: 'https://collector.internal:4318',
+        SIGNET_OTLP_CA_CERT: rawCert,
+        OTEL_EXPORTER_OTLP_CERTIFICATE: '/nonexistent/ca.crt',
+      },
+    );
+    expect(inlineWins.otlpTls?.ca).toBeInstanceOf(Buffer);
+
+    // Mixed: CA from file + client cert/key from inline env
+    const mixed = configFromEnv(
+      { serviceName: 'mixed-tls' },
+      {
+        OTEL_ENDPOINT: 'https://collector.internal:4318',
+        OTEL_EXPORTER_OTLP_CERTIFICATE: certFixture.certFile,
+        SIGNET_OTLP_CLIENT_CERT: Buffer.from(rawCert, 'utf8').toString('base64'),
+        SIGNET_OTLP_CLIENT_KEY: Buffer.from(rawKey, 'utf8').toString('base64'),
+      },
+    );
+    expect(mixed.otlpTls?.ca).toBeInstanceOf(Buffer);
+    expect(mixed.otlpTls?.cert).toBeInstanceOf(Buffer);
+    expect(mixed.otlpTls?.key).toBeInstanceOf(Buffer);
+  });
+
+  it('rejects unpaired client TLS credentials without leaking private key contents', () => {
+    const rawCert = certFixture.certPem.toString('utf8');
+    const fakeSecretKey = '-----BEGIN PRIVATE KEY-----\nSUPER_SECRET_KEY_MATERIAL\n-----END PRIVATE KEY-----';
+
     expect(() =>
       configFromEnv(
-        { serviceName: 'mtls-missing-ca' },
+        { serviceName: 'unpaired-mtls' },
         {
-          OTEL_ENDPOINT: 'grpcs://collector.internal:4317',
-          OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE: certFixture.certFile,
-          OTEL_EXPORTER_OTLP_CLIENT_KEY: certFixture.keyFile,
+          OTEL_ENDPOINT: 'https://collector.internal:4318',
+          SIGNET_OTLP_CA_CERT: rawCert,
+          SIGNET_OTLP_CLIENT_CERT: rawCert,
         },
       ),
-    ).toThrow(/OTEL_EXPORTER_OTLP_CERTIFICATE/);
+    ).toThrow(/supplied together/);
+
+    let errMsg = '';
+    try {
+      configFromEnv(
+        { serviceName: 'invalid-key' },
+        {
+          OTEL_ENDPOINT: 'https://collector.internal:4318',
+          SIGNET_OTLP_CA_CERT: rawCert,
+          SIGNET_OTLP_CLIENT_CERT: rawCert,
+          SIGNET_OTLP_CLIENT_KEY: fakeSecretKey,
+        },
+      );
+    } catch (err) {
+      errMsg = err instanceof Error ? err.message : String(err);
+    }
+    expect(errMsg).toContain('invalid OTLP TLS client certificate or key');
+    expect(errMsg).not.toContain('SUPER_SECRET_KEY_MATERIAL');
   });
 
   it('passes custom env from initFromEnv through to buildResource without leaking process.env', async () => {
