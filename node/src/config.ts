@@ -377,6 +377,7 @@ export interface ParsedSignetDSN {
   otlpHeaders?: Record<string, string>;
   otlpTls?: TLSConfig;
   environment?: string;
+  namespace?: string;
   metricsEnabled?: boolean;
   tracingEnabled?: boolean;
   loggingEnabled?: boolean;
@@ -509,6 +510,7 @@ export function parseDSN(raw: string): ParsedSignetDSN {
 
   const ALLOWED_PARAMS = new Set([
     'env',
+    'namespace',
     'insecure',
     'ca',
     'ca_file',
@@ -525,6 +527,7 @@ export function parseDSN(raw: string): ParsedSignetDSN {
   }
 
   const envParam = firstNonEmpty(params.get('env') ?? undefined);
+  const namespaceParam = firstNonEmpty(params.get('namespace') ?? undefined);
   const insecureParam = parseBoolEnv(params.get('insecure') ?? undefined);
   const caParam = firstNonEmpty(params.get('ca') ?? undefined);
   const caFileParam = firstNonEmpty(params.get('ca_file') ?? undefined);
@@ -564,6 +567,7 @@ export function parseDSN(raw: string): ParsedSignetDSN {
     ...(otlpHeaders !== undefined ? { otlpHeaders } : {}),
     ...(otlpTls !== undefined ? { otlpTls } : {}),
     ...(envParam !== undefined ? { environment: envParam } : {}),
+    ...(namespaceParam !== undefined ? { namespace: namespaceParam } : {}),
     ...(metricsParam !== undefined ? { metricsEnabled: metricsParam } : {}),
     ...(tracingParamOrUndefined(tracesParam)),
     ...(logsParam !== undefined ? { loggingEnabled: logsParam } : {}),
@@ -632,7 +636,7 @@ export function configFromEnv(
   const namespace =
     restOverrides.namespace !== undefined
       ? restOverrides.namespace
-      : firstNonEmpty(env.K8S_NAMESPACE_NAME, env.POD_NAMESPACE);
+      : firstNonEmpty(env.K8S_NAMESPACE_NAME, env.POD_NAMESPACE, dsn?.namespace);
 
   const otlpEndpoint =
     restOverrides.otlpEndpoint !== undefined

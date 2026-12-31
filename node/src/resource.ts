@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { hostname } from 'node:os';
 import { defaultResource, resourceFromAttributes, type Resource } from '@opentelemetry/resources';
 import {
@@ -8,11 +9,33 @@ import type { ResourceAttributeValue, SignetConfig } from './config.js';
 
 const ATTR_SERVICE_INSTANCE_ID = 'service.instance.id';
 const ATTR_DEPLOYMENT_ENVIRONMENT_NAME = 'deployment.environment.name';
+const ATTR_HOST_NAME = 'host.name';
 const ATTR_PROCESS_PID = 'process.pid';
 const ATTR_K8S_NAMESPACE_NAME = 'k8s.namespace.name';
 const ATTR_K8S_POD_NAME = 'k8s.pod.name';
 const ATTR_K8S_NODE_NAME = 'k8s.node.name';
 const ATTR_K8S_CONTAINER_NAME = 'k8s.container.name';
+
+export const DEFAULT_K8S_SA_NAMESPACE_PATH =
+  '/var/run/secrets/kubernetes.io/serviceaccount/namespace';
+
+/**
+ * Reads the mounted Kubernetes ServiceAccount namespace file when running
+ * inside a Kubernetes pod. Returns `undefined` outside Kubernetes or if unreadable.
+ */
+export function detectK8sNamespace(
+  saNamespacePath: string = DEFAULT_K8S_SA_NAMESPACE_PATH,
+): string | undefined {
+  if (!saNamespacePath) {
+    return undefined;
+  }
+  try {
+    const content = readFileSync(saNamespacePath, 'utf8').trim();
+    return content || undefined;
+  } catch {
+    return undefined;
+  }
+}
 
 function parseOtelResourceAttributes(raw: string | undefined): Record<string, string> {
   const out: Record<string, string> = Object.create(null);
@@ -52,7 +75,10 @@ function parseOtelResourceAttributes(raw: string | undefined): Record<string, st
  * 3. Kubernetes downward-API env vars (`K8S_NAMESPACE_NAME`/`POD_NAMESPACE`,
  *    `K8S_POD_NAME`/`POD_NAME`, `K8S_NODE_NAME`/`NODE_NAME`, `K8S_CONTAINER_NAME`/`CONTAINER_NAME`)
  * 4. `OTEL_RESOURCE_ATTRIBUTES`
- * 5. OTel `defaultResource()` (`telemetry.sdk.*`)
+ * 5. Auto-detected host and in-cluster Kubernetes metadata (`host.name` from
+ *    `os.hostname()`, `/var/run/secrets/kubernetes.io/serviceaccount/namespace`,
+ *    and pod hostname when inside a K8s pod)
+ * 6. OTel `defaultResource()` (`telemetry.sdk.*`)
  */
 export function buildResource(
   cfg: Pick<
@@ -65,10 +91,24 @@ export function buildResource(
     | 'resourceAttributes'
   >,
   env: NodeJS.ProcessEnv = process.env,
+  saNamespacePath: string = DEFAULT_K8S_SA_NAMESPACE_PATH,
 ): Resource {
-  const attrs: Record<string, ResourceAttributeValue> = {
-    ...parseOtelResourceAttributes(env.OTEL_RESOURCE_ATTRIBUTES),
-  };
+  const attrs: Record<string, ResourceAttributeValue> = Object.create(null);
+
+  const saNamespace = detectK8sNamespace(saNamespacePath);
+  const inK8s = Boolean(saNamespace || env.KUBERNETES_SERVICE_HOST?.trim());
+  if (saNamespace) {
+    attrs[ATTR_K8S_NAMESPACE_NAME] = saNamespace;
+  }
+  const host = hostname().trim();
+  if (host) {
+    attrs[ATTR_HOST_NAME] = host;
+    if (inK8s) {
+      attrs[ATTR_K8S_POD_NAME] = host;
+    }
+  }
+
+  Object.assign(attrs, parseOtelResourceAttributes(env.OTEL_RESOURCE_ATTRIBUTES));
 
   const k8sNamespace = env.K8S_NAMESPACE_NAME?.trim() || env.POD_NAMESPACE?.trim();
   const k8sPod = env.K8S_POD_NAME?.trim() || env.POD_NAME?.trim();

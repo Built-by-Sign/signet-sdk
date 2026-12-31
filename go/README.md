@@ -52,6 +52,7 @@ SIGNET_DSN="https://<token>@otlp.signet.xyz"
 | Query 参数 | 说明 | 默认值 |
 |---|---|---|
 | `env` | 运行环境（未设时回退 `APP_ENV` → `NODE_ENV`） | — |
+| `namespace` | 命名空间 `k8s.namespace.name`（K8s Pod 内自动探测；未设时平台兜底 `default`） | — |
 | `insecure` | 设 `1` 跳过自签 TLS 校验（仅 `https` / `grpcs`） | `0` |
 | `logs` | 设 `0` 关闭 OTLP 日志直推（Agent 已采 Docker 日志时防重复） | `1` |
 | `metrics` | 设 `0` 关闭 Metrics 导出 | `1` |
@@ -79,5 +80,5 @@ SIGNET_DSN="https://<token>@otlp.signet.xyz"
 ## 手动配置与平台部署
 
 - 需完全代码显式配置时调用 [`signet.Init`](signet.go)（可用 `TLSConfigFromFiles` / `TLSConfigFromPEM` 构造自定义 TLS）。
-- 平台部署与 Grafana 验证见 [Signet 部署指南](https://github.com/Built-by-Sign/Signet/blob/main/docs/install-compose.md)。
-- License: [MIT](LICENSE)
+- 平台部署与 Grafana 验证见 [Signet 部署指南](https://github.com/Built-by-Sign/Signet/blob/main/platform/README.md)。
+- License: [MIT](../LICENSE)

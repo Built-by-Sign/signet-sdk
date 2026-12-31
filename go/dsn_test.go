@@ -41,7 +41,7 @@ func TestParseDSN(t *testing.T) {
 	certPEM, _, certFile, _ := createTestCertPEM(t)
 
 	t.Run("public https bearer with system CA", func(t *testing.T) {
-		got, err := ParseDSN("https://sk-live-123@otlp.signet.xyz/otlp?env=production&sample=0.5&log_level=warn")
+		got, err := ParseDSN("https://sk-live-123@otlp.signet.xyz/otlp?env=production&namespace=payments&sample=0.5&log_level=warn")
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -56,6 +56,9 @@ func TestParseDSN(t *testing.T) {
 		}
 		if got.Environment != "production" {
 			t.Fatalf("env = %q", got.Environment)
+		}
+		if got.Namespace != "payments" {
+			t.Fatalf("namespace = %q", got.Namespace)
 		}
 		if got.SampleRatio == nil || *got.SampleRatio != 0.5 {
 			t.Fatalf("sample = %v", got.SampleRatio)
@@ -156,12 +159,12 @@ func TestConfigFromEnvWithDSNAndInlinePEM(t *testing.T) {
 
 	t.Run("SIGNET_DSN end-to-end with Init", func(t *testing.T) {
 		cfg, err := configFromLookup(lookupFrom(map[string]string{
-			"SIGNET_DSN": "https://tok-1@10.0.1.5:4318?insecure=1&env=staging&logs=0",
+			"SIGNET_DSN": "https://tok-1@10.0.1.5:4318?insecure=1&env=staging&namespace=billing&logs=0",
 		}), Config{ServiceName: "go-dsn-svc"})
 		if err != nil {
 			t.Fatalf("configFromLookup error: %v", err)
 		}
-		if cfg.OTLPEndpoint != "https://10.0.1.5:4318" || cfg.Environment != "staging" {
+		if cfg.OTLPEndpoint != "https://10.0.1.5:4318" || cfg.Environment != "staging" || cfg.Namespace != "billing" {
 			t.Fatalf("unexpected cfg: %+v", cfg)
 		}
 		if cfg.OTLPHeaders["Authorization"] != "Bearer tok-1" {
@@ -173,6 +176,18 @@ func TestConfigFromEnvWithDSNAndInlinePEM(t *testing.T) {
 		if cfg.Logging.Enabled || !cfg.Metrics.Enabled || !cfg.Tracing.Enabled {
 			t.Fatalf("unexpected signal toggles: metrics=%v tracing=%v logging=%v",
 				cfg.Metrics.Enabled, cfg.Tracing.Enabled, cfg.Logging.Enabled)
+		}
+
+		// K8S_NAMESPACE_NAME / POD_NAMESPACE take precedence over DSN namespace
+		envWins, err := configFromLookup(lookupFrom(map[string]string{
+			"SIGNET_DSN":    "https://tok-1@10.0.1.5:4318?insecure=1&namespace=from-dsn",
+			"POD_NAMESPACE": "from-pod-env",
+		}), Config{ServiceName: "go-dsn-svc"})
+		if err != nil {
+			t.Fatalf("configFromLookup error: %v", err)
+		}
+		if envWins.Namespace != "from-pod-env" {
+			t.Fatalf("namespace = %q, want 'from-pod-env'", envWins.Namespace)
 		}
 
 		obs, err := Init(cfg)

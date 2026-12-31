@@ -24,6 +24,7 @@ type ParsedDSN struct {
 	OTLPHeaders    map[string]string
 	OTLPTLS        *tls.Config
 	Environment    string
+	Namespace      string
 	MetricsEnabled *bool
 	TracingEnabled *bool
 	LoggingEnabled *bool
@@ -105,7 +106,7 @@ func decodePEMMaterial(raw string) []byte {
 //   - `https://<token>@host` -> `Authorization: Bearer <token>`
 //   - `https://<header>:<value>@host` -> `<header>: <value>`
 //
-// Supported query parameters: `env`, `insecure`, `ca`, `ca_file`,
+// Supported query parameters: `env`, `namespace`, `insecure`, `ca`, `ca_file`,
 // `logs`, `metrics`, `traces`, `sample`, `log_level`.
 // Errors never include the raw DSN or credential values.
 func ParseDSN(raw string) (ParsedDSN, error) {
@@ -189,7 +190,7 @@ func ParseDSN(raw string) (ParsedDSN, error) {
 	}
 
 	allowed := map[string]struct{}{
-		"env": {}, "insecure": {}, "ca": {}, "ca_file": {},
+		"env": {}, "namespace": {}, "insecure": {}, "ca": {}, "ca_file": {},
 		"logs": {}, "metrics": {}, "traces": {}, "sample": {}, "log_level": {},
 	}
 	for key, vals := range q {
@@ -209,6 +210,7 @@ func ParseDSN(raw string) (ParsedDSN, error) {
 	}
 
 	out.Environment = get("env")
+	out.Namespace = get("namespace")
 
 	insecureVal, err := parseBoolParam(get("insecure"))
 	if err != nil {
@@ -339,6 +341,12 @@ func configFromLookup(lookup func(string) (string, bool), overrides ...Config) (
 		}
 		if cfg.Environment == "" {
 			cfg.Environment = getEnv("APP_ENV", "NODE_ENV")
+		}
+	}
+	if cfg.Namespace == "" {
+		cfg.Namespace = getEnv("K8S_NAMESPACE_NAME", "POD_NAMESPACE")
+		if cfg.Namespace == "" && parsedDSN != nil {
+			cfg.Namespace = parsedDSN.Namespace
 		}
 	}
 	if cfg.OTLPEndpoint == "" {

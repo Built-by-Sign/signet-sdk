@@ -9,7 +9,7 @@ Multi-language OpenTelemetry observability SDKs for [Signet](https://github.com/
 
 ## Signet platform
 
-The [Signet deployment guide](https://github.com/Built-by-Sign/Signet/blob/main/docs/install-compose.md)
+The [Signet deployment guide](https://github.com/Built-by-Sign/Signet/blob/main/platform/README.md)
 covers installing the Docker Compose platform, configuring its OTLP receiver,
 and viewing telemetry in Grafana.
 

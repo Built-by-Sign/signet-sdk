@@ -15,10 +15,12 @@ import (
 // It can be constructed directly or assembled by a configuration loader.
 // Do not log or serialize it when OTLPHeaders contains credentials.
 type Config struct {
-	ServiceName    string
-	ServiceVersion string
-	InstanceID     string // defaults to os.Hostname() if empty
-	Environment    string // "production", "staging", "development"
+	ServiceName        string
+	ServiceVersion     string
+	InstanceID         string         // defaults to os.Hostname() if empty
+	Environment        string         // "production", "staging", "development"
+	Namespace          string         // optional Kubernetes namespace (k8s.namespace.name); auto-detected in K8s pods if empty
+	ResourceAttributes map[string]any // optional extra resource attributes (string, bool, int/int64, float64)
 
 	OTLPEndpoint string            // shared OTLP URL: grpc://, grpcs://, http://, or https://
 	OTLPTLS      *tls.Config       // optional for TLS schemes (nil uses system root CAs with TLS 1.2+)

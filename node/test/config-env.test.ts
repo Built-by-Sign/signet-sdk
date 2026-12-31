@@ -188,11 +188,12 @@ describe('configFromEnv & K8s resource attributes', () => {
 
   it('parses SIGNET_DSN across public HTTPS, self-signed insecure, custom header, and plaintext agent modes', () => {
     // 1. Public HTTPS with Bearer token (system CA)
-    const pub = parseDSN('https://sk-live-123@otlp.signet.xyz/otlp?env=production&sample=0.5&log_level=warn');
+    const pub = parseDSN('https://sk-live-123@otlp.signet.xyz/otlp?env=production&namespace=payments&sample=0.5&log_level=warn');
     expect(pub.otlpEndpoint).toBe('https://otlp.signet.xyz/otlp');
     expect(pub.otlpHeaders).toEqual({ Authorization: 'Bearer sk-live-123' });
     expect(pub.otlpTls).toBeUndefined();
     expect(pub.environment).toBe('production');
+    expect(pub.namespace).toBe('payments');
     expect(pub.sampleRatio).toBe(0.5);
     expect(pub.logLevel).toBe('warn');
 
@@ -232,13 +233,14 @@ describe('configFromEnv & K8s resource attributes', () => {
     const cfg = configFromEnv(
       { serviceName: 'dsn-svc' },
       {
-        SIGNET_DSN: 'https://secret-tok@10.0.1.5:4318?insecure=1&env=staging&logs=0',
+        SIGNET_DSN: 'https://secret-tok@10.0.1.5:4318?insecure=1&env=staging&namespace=billing&logs=0',
       },
     );
     expect(cfg.otlpEndpoint).toBe('https://10.0.1.5:4318');
     expect(cfg.otlpHeaders).toEqual({ Authorization: 'Bearer secret-tok' });
     expect(cfg.otlpTls).toEqual({ minVersion: 'TLSv1.2', rejectUnauthorized: false });
     expect(cfg.environment).toBe('staging');
+    expect(cfg.namespace).toBe('billing');
     expect(cfg.logging?.enabled).toBe(false);
     expect(cfg.metrics?.enabled).toBe(true);
     expect(cfg.tracing?.enabled).toBe(true);
@@ -247,13 +249,15 @@ describe('configFromEnv & K8s resource attributes', () => {
     const overridden = configFromEnv(
       { serviceName: 'dsn-override' },
       {
-        SIGNET_DSN: 'https://dsn-tok@otlp.signet.xyz?env=staging&logs=0',
+        SIGNET_DSN: 'https://dsn-tok@otlp.signet.xyz?env=staging&namespace=from-dsn&logs=0',
         OTEL_ENVIRONMENT: 'production',
+        POD_NAMESPACE: 'from-pod-env',
         SIGNET_LOGGING_ENABLED: 'true',
         SIGNET_OTLP_API_KEY: 'override-tok',
       },
     );
     expect(overridden.environment).toBe('production');
+    expect(overridden.namespace).toBe('from-pod-env');
     expect(overridden.logging?.enabled).toBe(true);
     expect(overridden.otlpHeaders).toEqual({ Authorization: 'Bearer override-tok' });
 

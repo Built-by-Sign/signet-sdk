@@ -200,7 +200,7 @@ func TestInit_ConfigAccessor(t *testing.T) {
 
 func TestWithLoggingEnrichesSuppliedHandler(t *testing.T) {
 	originalDefault, originalWriter, originalFlags := slog.Default(), log.Writer(), log.Flags()
-	obs, err := Init(Config{ServiceName: "svc", ServiceVersion: "1.2", InstanceID: "node-1", Environment: "test"})
+	obs, err := Init(Config{ServiceName: "svc", ServiceVersion: "1.2", InstanceID: "node-1", Environment: "test", Namespace: "checkout-ns"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -229,7 +229,7 @@ func TestWithLoggingEnrichesSuppliedHandler(t *testing.T) {
 	if err := json.Unmarshal(output.Bytes(), &record); err != nil {
 		t.Fatal(err)
 	}
-	for key, want := range map[string]string{"message": "request", "level": "DEBUG", "application": "checkout", "service.name": "svc", "service.version": "1.2", "service.id": "node-1", "deployment.environment.name": "test", "trace.id": tid.String(), "span.id": sid.String()} {
+	for key, want := range map[string]string{"message": "request", "level": "DEBUG", "application": "checkout", "service.name": "svc", "service.version": "1.2", "service.id": "node-1", "deployment.environment.name": "test", "k8s.namespace.name": "checkout-ns", "trace.id": tid.String(), "span.id": sid.String()} {
 		if record[key] != want {
 			t.Fatalf("%s = %v, want %s", key, record[key], want)
 		}

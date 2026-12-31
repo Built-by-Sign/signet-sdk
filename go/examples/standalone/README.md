@@ -2,7 +2,7 @@
 
 SDK example source for development and tests; it is not started with the platform.
 
-[Compose installation](https://github.com/Built-by-Sign/Signet/blob/main/docs/install-compose.md)
+[Compose installation](https://github.com/Built-by-Sign/Signet/blob/main/platform/README.md)
 
 ## Run as a host process
 
@@ -44,7 +44,7 @@ done
 logs `example failure`. `/work` caps its delay at 2 seconds, so it cannot by itself
 exercise the default 3-second slow-trace retention rule.
 
-Wait 30–60 seconds, then follow [platform verification](https://github.com/Built-by-Sign/Signet/blob/main/docs/install-compose.md#verification).
+Wait 30–60 seconds, then follow [platform verification](https://github.com/Built-by-Sign/Signet/blob/main/platform/README.md#验证).
 Select namespace=`compose` and service=`standalone-demo` in Grafana. Check
 heartbeat and request metrics, error traces, and the trace IDs in local logs.
 Ordinary traces are retained at 1%; error traces are the reliable verification case.

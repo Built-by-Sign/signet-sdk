@@ -236,6 +236,7 @@ function registerGlobalLoggerProvider(
  */
 export class Signet {
   private readonly cfg: ResolvedSignetConfig;
+  private readonly resolvedNamespace?: string;
   private readonly _meterProvider?: MeterProvider;
   private readonly _tracerProvider?: TracerProvider;
   private readonly _loggerProvider?: LoggerProvider;
@@ -246,6 +247,7 @@ export class Signet {
   /** @internal */
   constructor(params: {
     cfg: ResolvedSignetConfig;
+    resolvedNamespace?: string;
     meterProvider?: MeterProvider;
     tracerProvider?: TracerProvider;
     loggerProvider?: LoggerProvider;
@@ -253,6 +255,7 @@ export class Signet {
     cleanups: CleanupFn[];
   }) {
     this.cfg = params.cfg;
+    this.resolvedNamespace = params.resolvedNamespace;
     this._meterProvider = params.meterProvider;
     this._tracerProvider = params.tracerProvider;
     this._loggerProvider = params.loggerProvider;
@@ -302,6 +305,7 @@ export class Signet {
         serviceVersion: this.cfg.serviceVersion,
         instanceId: this.cfg.instanceId,
         environment: this.cfg.environment,
+        namespace: this.resolvedNamespace,
       },
       sink: sink ?? null,
       loggerProvider: this._loggerProvider,
@@ -395,6 +399,8 @@ function initWithEnv(input: SignetConfig, env?: NodeJS.ProcessEnv): Signet {
 
   try {
     const resource = buildResource(cfg, env);
+    const rawNs = resource.attributes['k8s.namespace.name'];
+    const resolvedNamespace = typeof rawNs === 'string' && rawNs.trim() ? rawNs.trim() : undefined;
 
     // --- Logging (registered first so close() flushes logs last) ---
     if (cfg.logging.enabled) {
@@ -506,6 +512,7 @@ function initWithEnv(input: SignetConfig, env?: NodeJS.ProcessEnv): Signet {
 
     return new Signet({
       cfg,
+      resolvedNamespace,
       meterProvider,
       tracerProvider,
       loggerProvider,

@@ -1,7 +1,8 @@
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import {
+  configFromEnv,
   createJSONSink,
-  initFromEnv,
+  init,
   recordAppError,
 } from '@built-by-sign/signet-sdk';
 import {
@@ -27,13 +28,17 @@ function boundedDelay(raw: string | null): number {
 }
 
 async function main(): Promise<void> {
-  const obs = initFromEnv({
+  const cfg = configFromEnv({
     serviceName: process.env.OTEL_SERVICE_NAME || SERVICE_NAME,
     serviceVersion: SERVICE_VERSION,
-    environment: process.env.OTEL_ENVIRONMENT || 'staging',
     metrics: { pushIntervalMs: 1000 },
     tracing: { batchTimeoutMs: 500 },
+    logging: { exportIntervalMs: 500 },
   });
+  if (!cfg.environment) {
+    cfg.environment = 'staging';
+  }
+  const obs = init(cfg);
 
   const logger = obs.withLogging(createJSONSink({ level: 'info' }));
   const health = obs.healthHandler();

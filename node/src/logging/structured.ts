@@ -9,6 +9,7 @@ export const KEY_SERVICE_ID = 'service.id';
 export const KEY_SERVICE = 'service.name';
 export const KEY_VERSION = 'service.version';
 export const KEY_ENVIRONMENT = 'deployment.environment.name';
+export const KEY_NAMESPACE = 'k8s.namespace.name';
 export const KEY_TIMESTAMP = 'ts';
 export const KEY_CALLER = 'caller';
 export const KEY_LEVEL = 'level';
@@ -22,6 +23,7 @@ export interface ServiceIdentity {
   serviceVersion?: string;
   instanceId: string;
   environment?: string;
+  namespace?: string;
 }
 
 export interface TraceLogFields {
@@ -34,6 +36,7 @@ export interface ServiceLogFields {
   'service.version': string;
   'service.id': string;
   'deployment.environment.name'?: string;
+  'k8s.namespace.name'?: string;
 }
 
 /**
@@ -45,8 +48,13 @@ export function getServiceLogFields(identity: ServiceIdentity): ServiceLogFields
     [KEY_VERSION]: identity.serviceVersion ?? '',
     [KEY_SERVICE_ID]: identity.instanceId,
   };
-  if (identity.environment) {
-    fields[KEY_ENVIRONMENT] = identity.environment;
+  const env = identity.environment?.trim();
+  if (env) {
+    fields[KEY_ENVIRONMENT] = env;
+  }
+  const ns = identity.namespace?.trim();
+  if (ns) {
+    fields[KEY_NAMESPACE] = ns;
   }
   return fields;
 }
