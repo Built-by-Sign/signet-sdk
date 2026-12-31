@@ -3,29 +3,56 @@ package logging
 import (
 	"context"
 	"log/slog"
+	"strings"
 
 	"go.opentelemetry.io/otel/trace"
 )
 
-// WrapHandler adds service identity and per-call trace context to h.
-// A non-empty environment adds deployment.environment.name.
+// ServiceIdentity identifies the service emitting structured local logs.
+type ServiceIdentity struct {
+	ServiceName    string
+	ServiceVersion string
+	InstanceID     string
+	Environment    string
+	Namespace      string
+}
+
+// WrapHandlerWithIdentity adds service identity and per-call trace context to h.
+// Non-empty Environment adds deployment.environment.name; non-empty Namespace adds
+// k8s.namespace.name so local JSON logs match OTLP resource metadata.
 // Configure formatting, output and level on h before wrapping. Apply groups
 // after wrapping to keep the injected fields outside those groups; existing
 // groups on h cannot be undone. Bound LogValuers are resolved when attributes
 // are attached, including values in nested groups. A nil handler panics.
-func WrapHandler(h slog.Handler, serviceName, serviceVersion, instanceID, environment string) slog.Handler {
+func WrapHandlerWithIdentity(h slog.Handler, id ServiceIdentity) slog.Handler {
 	if h == nil {
 		panic("signet/logging: nil handler")
 	}
 	attrs := []slog.Attr{
-		slog.String(KeyService, serviceName),
-		slog.String(KeyVersion, serviceVersion),
-		slog.String(KeyServiceID, instanceID),
+		slog.String(KeyService, id.ServiceName),
+		slog.String(KeyVersion, id.ServiceVersion),
+		slog.String(KeyServiceID, id.InstanceID),
 	}
-	if environment != "" {
-		attrs = append(attrs, slog.String("deployment.environment.name", environment))
+	if env := strings.TrimSpace(id.Environment); env != "" {
+		attrs = append(attrs, slog.String(KeyEnvironment, env))
+	}
+	if ns := strings.TrimSpace(id.Namespace); ns != "" {
+		attrs = append(attrs, slog.String(KeyNamespace, ns))
 	}
 	return &traceContextHandler{base: h.WithAttrs(attrs)}
+}
+
+// WrapHandler adds service identity and per-call trace context to h.
+// A non-empty environment adds deployment.environment.name.
+// For namespace support, use WrapHandlerWithIdentity.
+// A nil handler panics.
+func WrapHandler(h slog.Handler, serviceName, serviceVersion, instanceID, environment string) slog.Handler {
+	return WrapHandlerWithIdentity(h, ServiceIdentity{
+		ServiceName:    serviceName,
+		ServiceVersion: serviceVersion,
+		InstanceID:     instanceID,
+		Environment:    environment,
+	})
 }
 
 // traceContextHandler injects trace.id/span.id from the active span at the ROOT

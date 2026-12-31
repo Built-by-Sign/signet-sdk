@@ -7,7 +7,7 @@ import {
   resolveHeaders,
   resolveTLS,
 } from '../src/otlp/transport.js';
-import { tlsConfigFromFiles } from '../src/config.js';
+import { tlsConfigFromFiles, tlsConfigFromPEM } from '../src/config.js';
 import { createSelfSignedCertFixture, type SelfSignedCertFixture } from './helpers.js';
 
 describe('otlp/transport', () => {
@@ -116,8 +116,30 @@ describe('otlp/transport', () => {
       ).toThrow();
     });
 
-    it('requires valid CA for secure schemes and clones config', () => {
-      expect(() => resolveTLS('grpcs://localhost:4317', undefined)).toThrow();
+    it('uses system CA by default for secure schemes, validates explicit CA, and clones config', () => {
+      const defaultGrpcTls = resolveTLS('grpcs://localhost:4317', undefined);
+      expect(defaultGrpcTls).toEqual({ minVersion: 'TLSv1.2' });
+
+      const insecureHttpsTls = resolveTLS('https://localhost:4318', {
+        rejectUnauthorized: false,
+      });
+      expect(insecureHttpsTls).toEqual({ minVersion: 'TLSv1.2', rejectUnauthorized: false });
+
+      const defaultGrpcOpts = buildGRPCExporterOptions(
+        parseEndpoint('grpcs://localhost:4317'),
+        undefined,
+        defaultGrpcTls,
+      );
+      expect(defaultGrpcOpts.credentials._isSecure()).toBe(true);
+
+      const insecureGrpcOpts = buildGRPCExporterOptions(
+        parseEndpoint('grpcs://localhost:4317'),
+        undefined,
+        { rejectUnauthorized: false },
+      );
+      expect(insecureGrpcOpts.credentials._isSecure()).toBe(true);
+
+      // Explicit empty or invalid CA is still rejected
       expect(() => resolveTLS('https://localhost:4318', { ca: '' })).toThrow();
       expect(() =>
         resolveTLS('https://localhost:4318', { ca: certFixture.keyPem }),
@@ -178,6 +200,30 @@ describe('otlp/transport', () => {
       expect(() => tlsConfigFromFiles(certFixture.certFile, '', certFixture.keyFile)).toThrow();
       expect(() => tlsConfigFromFiles(certFixture.keyFile)).toThrow();
       expect(() => tlsConfigFromFiles(`${certFixture.certFile}.missing`)).toThrow();
+    });
+
+    it('loads server CA and optional mTLS cert/key from inline PEM or base64 via tlsConfigFromPEM', () => {
+      const rawCert = certFixture.certPem.toString('utf8');
+      const rawKey = certFixture.keyPem.toString('utf8');
+
+      const serverTls = tlsConfigFromPEM(rawCert);
+      expect(serverTls.ca).toBeInstanceOf(Buffer);
+      expect(serverTls.cert).toBeUndefined();
+      expect(serverTls.key).toBeUndefined();
+
+      const escapedMtLs = tlsConfigFromPEM({
+        ca: rawCert.replace(/\r?\n/g, '\\n'),
+        cert: Buffer.from(rawCert, 'utf8').toString('base64'),
+        key: Buffer.from(rawKey, 'utf8').toString('base64'),
+      });
+      expect(escapedMtLs.ca).toBeInstanceOf(Buffer);
+      expect(escapedMtLs.cert).toBeInstanceOf(Buffer);
+      expect(escapedMtLs.key).toBeInstanceOf(Buffer);
+
+      expect(() => tlsConfigFromPEM('')).toThrow();
+      expect(() => tlsConfigFromPEM(rawCert, rawCert)).toThrow();
+      expect(() => tlsConfigFromPEM(rawCert, '', rawKey)).toThrow();
+      expect(() => tlsConfigFromPEM(rawKey)).toThrow();
     });
 
     it('rejects PEM-framed corrupt CA inputs and accepts multi-certificate CA bundles', () => {

@@ -55,8 +55,9 @@ func ParseEndpoint(raw string) (Endpoint, error) {
 }
 
 // ResolveTLS validates settings and clones caller-owned TLS configuration.
-// Secure schemes require explicit RootCAs containing at least one certificate.
-// Client certificates or GetClientCertificate enable mTLS without a separate mode.
+// For secure schemes (https://, grpcs://), a nil cfg defaults to system root CAs
+// with TLS 1.2+. Custom RootCAs, InsecureSkipVerify, or client certificates
+// (Certificates / GetClientCertificate) are preserved on the cloned config.
 func ResolveTLS(endpoint string, cfg *tls.Config) (*tls.Config, error) {
 	if endpoint == "" {
 		if cfg != nil {
@@ -75,12 +76,13 @@ func ResolveTLS(endpoint string, cfg *tls.Config) (*tls.Config, error) {
 		return nil, nil
 	}
 	if cfg == nil {
-		return nil, fmt.Errorf("signet: TLS endpoint requires an OTLP TLS config")
+		return &tls.Config{MinVersion: tls.VersionTLS12}, nil
 	}
-	if cfg.RootCAs == nil || len(cfg.RootCAs.Subjects()) == 0 {
-		return nil, fmt.Errorf("signet: OTLP TLS RootCAs must contain at least one CA certificate")
+	cloned := cfg.Clone()
+	if cloned.MinVersion == 0 {
+		cloned.MinVersion = tls.VersionTLS12
 	}
-	return cfg.Clone(), nil
+	return cloned, nil
 }
 
 // ResolveHeaders validates and copies explicit headers, normalizing names to lowercase

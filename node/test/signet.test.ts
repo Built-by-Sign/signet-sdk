@@ -309,6 +309,7 @@ describe('signet.init', () => {
       serviceVersion: '2.0.0',
       instanceId: 'task-9',
       environment: 'prod',
+      namespace: 'payments',
       otlpEndpoint: stub.url,
       otlpHeaders: { Authorization: 'Bearer test-key' },
       logging: { enabled: true, level: 'info' },
@@ -353,6 +354,7 @@ describe('signet.init', () => {
     expect(first['service.version']).toBe('2.0.0');
     expect(first['service.id']).toBe('task-9');
     expect(first['deployment.environment.name']).toBe('prod');
+    expect(first['k8s.namespace.name']).toBe('payments');
     expect(first['trace.id']).toBe('0af7651916cd43dd8448eb211c80319c');
     expect(first['span.id']).toBe('b7ad6b7169203331');
     expect(first['amount']).toBe(99);

@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -14,6 +15,7 @@ import (
 
 	signet "github.com/built-by-sign/signet-sdk/go"
 	signethttp "github.com/built-by-sign/signet-sdk/go/contrib/nethttp"
+	"github.com/built-by-sign/signet-sdk/go/observable"
 
 	"github.com/samber/lo"
 
@@ -35,26 +37,25 @@ func main() {
 }
 
 func run() error {
-	token := os.Getenv("SIGNET_OTLP_API_KEY")
-	if token == "" {
-		return fmt.Errorf("SIGNET_OTLP_API_KEY is required")
-	}
-
-	serverTLS, err := signet.TLSConfigFromFiles(os.Getenv("OTEL_EXPORTER_OTLP_CERTIFICATE"), "", "")
-	if err != nil {
-		return err
-	}
-	obs, err := signet.Init(signet.Config{
+	cfg, err := signet.ConfigFromEnv(signet.Config{
 		ServiceName:    Name,
 		ServiceVersion: Version,
 		InstanceID:     id,
-		Environment:    lo.CoalesceOrEmpty(os.Getenv("OTEL_ENVIRONMENT"), "staging"),
-		OTLPEndpoint:   lo.CoalesceOrEmpty(os.Getenv("OTEL_ENDPOINT"), "grpcs://localhost:4317"),
-		OTLPTLS:        serverTLS,
-		OTLPHeaders:    map[string]string{"Authorization": "Bearer " + token},
-		Metrics:        signet.MetricsConfig{Enabled: true, PushInterval: time.Second},
-		Tracing:        signet.TracingConfig{Enabled: true, BatchTimeout: 500 * time.Millisecond},
+		Metrics:        signet.MetricsConfig{PushInterval: time.Second},
+		Tracing:        signet.TracingConfig{BatchTimeout: 500 * time.Millisecond},
+		Logging:        signet.LoggingConfig{ExportInterval: 500 * time.Millisecond, AddSource: true},
 	})
+	if err != nil {
+		return fmt.Errorf("load observability config: %w", err)
+	}
+	if cfg.Environment == "" {
+		cfg.Environment = "staging"
+	}
+	if v, ok := os.LookupEnv("SIGNET_OTLP_LOGS"); ok {
+		cfg.Logging.Enabled = v == "true"
+	}
+
+	obs, err := signet.Init(cfg)
 	if err != nil {
 		return fmt.Errorf("initialize observability: %w", err)
 	}
@@ -99,7 +100,9 @@ func run() error {
 		}
 	})
 	mux.HandleFunc("GET /error", func(w http.ResponseWriter, r *http.Request) {
-		slog.ErrorContext(r.Context(), "example failure")
+		err := errors.New("example failure")
+		observable.RecordAppError(r.Context(), "DEMO_EXAMPLE_ERROR", err)
+		slog.ErrorContext(r.Context(), "example failure", "err", err)
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "example failure"})
 	})
 	mux.Handle("GET /healthz", health.LiveHandler())

@@ -200,7 +200,7 @@ func TestInit_ConfigAccessor(t *testing.T) {
 
 func TestWithLoggingEnrichesSuppliedHandler(t *testing.T) {
 	originalDefault, originalWriter, originalFlags := slog.Default(), log.Writer(), log.Flags()
-	obs, err := Init(Config{ServiceName: "svc", ServiceVersion: "1.2", InstanceID: "node-1", Environment: "test"})
+	obs, err := Init(Config{ServiceName: "svc", ServiceVersion: "1.2", InstanceID: "node-1", Environment: "test", Namespace: "checkout-ns"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -229,7 +229,7 @@ func TestWithLoggingEnrichesSuppliedHandler(t *testing.T) {
 	if err := json.Unmarshal(output.Bytes(), &record); err != nil {
 		t.Fatal(err)
 	}
-	for key, want := range map[string]string{"message": "request", "level": "DEBUG", "application": "checkout", "service.name": "svc", "service.version": "1.2", "service.id": "node-1", "deployment.environment.name": "test", "trace.id": tid.String(), "span.id": sid.String()} {
+	for key, want := range map[string]string{"message": "request", "level": "DEBUG", "application": "checkout", "service.name": "svc", "service.version": "1.2", "service.id": "node-1", "deployment.environment.name": "test", "k8s.namespace.name": "checkout-ns", "trace.id": tid.String(), "span.id": sid.String()} {
 		if record[key] != want {
 			t.Fatalf("%s = %v, want %s", key, record[key], want)
 		}
@@ -379,12 +379,13 @@ func TestInitValidatesAndCopiesTLSConfig(t *testing.T) {
 		transport *tls.Config
 		wantErr   bool
 	}{
-		{"TLS missing config", nil, true},
+		{"TLS nil config uses system CA", nil, false},
 		{"TLS customized", &tls.Config{RootCAs: roots, ServerName: "collector.internal", InsecureSkipVerify: true, MinVersion: tls.VersionTLS13}, false},
 		{"TLS client certificate", &tls.Config{RootCAs: roots, Certificates: []tls.Certificate{{}}}, false},
 		{"TLS client callback", &tls.Config{RootCAs: roots, GetClientCertificate: callback}, false},
 		{"custom TLS with client certificate", &tls.Config{RootCAs: roots, ServerName: "collector.internal", InsecureSkipVerify: true, Certificates: []tls.Certificate{{}}}, false},
-		{"TLS empty config", &tls.Config{}, true},
+		{"TLS empty config uses system CA", &tls.Config{}, false},
+		{"TLS insecure skip verify without CA", &tls.Config{InsecureSkipVerify: true}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			obs, err := Init(Config{ServiceName: "test", OTLPEndpoint: "grpcs://localhost:4317", OTLPTLS: tc.transport})
@@ -397,6 +398,9 @@ func TestInitValidatesAndCopiesTLSConfig(t *testing.T) {
 			defer obs.Close()
 			got := obs.Config()
 			original := tc.transport
+			if original == nil {
+				return
+			}
 			if got.OTLPTLS == original {
 				t.Fatal("TLS configuration must be cloned")
 			}

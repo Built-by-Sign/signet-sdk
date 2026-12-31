@@ -76,7 +76,8 @@ const closeTimeout = 10 * time.Second
 // Signet is the initialized observability instance.
 // It exposes framework-agnostic OTel providers and HTTP handlers.
 type Signet struct {
-	cfg Config
+	cfg               Config
+	resolvedNamespace string
 
 	meterProvider  *sdkmetric.MeterProvider
 	tracerProvider *sdktrace.TracerProvider
@@ -111,6 +112,13 @@ func Init(cfg Config) (*Signet, error) {
 	if cfg.InstanceID == "" {
 		cfg.InstanceID, _ = os.Hostname()
 	}
+	if cfg.ResourceAttributes != nil {
+		copied := make(map[string]any, len(cfg.ResourceAttributes))
+		for k, v := range cfg.ResourceAttributes {
+			copied[k] = v
+		}
+		cfg.ResourceAttributes = copied
+	}
 	if err := validateConfig(cfg); err != nil {
 		return nil, err
 	}
@@ -131,6 +139,7 @@ func Init(cfg Config) (*Signet, error) {
 	if err != nil {
 		return fail(err)
 	}
+	s.resolvedNamespace = resourceStringAttr(res, attrK8sNamespaceName)
 
 	// --- Logging (registered first so CloseContext flushes logs last) ---
 	if cfg.Logging.Enabled {
@@ -231,8 +240,15 @@ func Init(cfg Config) (*Signet, error) {
 //     output with external stdout log forwarders (e.g. Docker filelog) to prevent
 //     duplicate ingestion in Loki.
 func (s *Signet) WithLogging(h slog.Handler) slog.Handler {
+	identity := siglogging.ServiceIdentity{
+		ServiceName:    s.cfg.ServiceName,
+		ServiceVersion: s.cfg.ServiceVersion,
+		InstanceID:     s.cfg.InstanceID,
+		Environment:    s.cfg.Environment,
+		Namespace:      s.resolvedNamespace,
+	}
 	if s.loggerProvider == nil {
-		return siglogging.WrapHandler(h, s.cfg.ServiceName, s.cfg.ServiceVersion, s.cfg.InstanceID, s.cfg.Environment)
+		return siglogging.WrapHandlerWithIdentity(h, identity)
 	}
 	otelHandler := siglogging.NewOTelHandler(s.cfg.ServiceName, siglogging.OTelHandlerOptions{
 		LoggerProvider: s.loggerProvider,
@@ -243,7 +259,7 @@ func (s *Signet) WithLogging(h slog.Handler) slog.Handler {
 	if h == nil {
 		return otelHandler
 	}
-	localHandler := siglogging.WrapHandler(h, s.cfg.ServiceName, s.cfg.ServiceVersion, s.cfg.InstanceID, s.cfg.Environment)
+	localHandler := siglogging.WrapHandlerWithIdentity(h, identity)
 	return siglogging.MultiHandler(localHandler, otelHandler)
 }
 

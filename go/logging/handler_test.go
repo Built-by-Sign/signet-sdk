@@ -58,6 +58,38 @@ func TestWrapHandler_KeysAndTraceCorrelation(t *testing.T) {
 	}
 }
 
+func TestWrapHandlerWithIdentity_IncludesNamespace(t *testing.T) {
+	var buf bytes.Buffer
+	logger := slog.New(WrapHandlerWithIdentity(slog.NewJSONHandler(&buf, nil), ServiceIdentity{
+		ServiceName:    "svc",
+		ServiceVersion: "1.0.0",
+		InstanceID:     "inst-1",
+		Environment:    "production",
+		Namespace:      "payments",
+	})).WithGroup("req")
+
+	logger.Info("hello", "path", "/pay")
+
+	rec := decodeLine(t, buf.Bytes())
+	if rec["k8s.namespace.name"] != "payments" {
+		t.Fatalf("k8s.namespace.name = %v, want payments", rec["k8s.namespace.name"])
+	}
+	if rec["deployment.environment.name"] != "production" {
+		t.Fatalf("deployment.environment.name = %v, want production", rec["deployment.environment.name"])
+	}
+
+	buf.Reset()
+	noNS := slog.New(WrapHandlerWithIdentity(slog.NewJSONHandler(&buf, nil), ServiceIdentity{
+		ServiceName: "svc",
+		InstanceID:  "inst-1",
+	}))
+	noNS.Info("hello")
+	rec2 := decodeLine(t, buf.Bytes())
+	if _, ok := rec2["k8s.namespace.name"]; ok {
+		t.Fatalf("empty namespace should be omitted: %v", rec2)
+	}
+}
+
 func TestWrapHandler_NoTraceKeysWhenNoSpan(t *testing.T) {
 	var buf bytes.Buffer
 	logger := slog.New(WrapHandler(slog.NewJSONHandler(&buf, nil), "svc", "1.0.0", "inst", ""))

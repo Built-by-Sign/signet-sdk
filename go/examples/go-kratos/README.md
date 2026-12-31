@@ -1,6 +1,6 @@
 # Signet Go-Kratos trace example
 
-[Compose installation](https://github.com/Built-by-Sign/Signet/blob/main/docs/install-compose.md)
+[Compose installation](https://github.com/Built-by-Sign/Signet/blob/main/platform/README.md)
 
 This example contains two Kratos microservices. Both expose HTTP and gRPC and
 both use the Signet SDK from this repository through the `go.mod` replace rule.

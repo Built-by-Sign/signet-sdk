@@ -204,6 +204,71 @@ func TestStart_EndWithError(t *testing.T) {
 	}
 }
 
+func TestRecordAppError(t *testing.T) {
+	t.Run("records error code, exception, and error status on active span", func(t *testing.T) {
+		rec := tracetest.NewSpanRecorder()
+		tp := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(rec))
+		tracer := tp.Tracer("test")
+
+		ctx, span := Start(context.Background(), tracer, "biz.Charge")
+		RecordAppError(ctx, "INSUFFICIENT_BALANCE", errors.New("balance too low"))
+		span.Span.End()
+
+		spans := rec.Ended()
+		if len(spans) != 1 {
+			t.Fatalf("expected 1 span, got %d", len(spans))
+		}
+		var codeVal string
+		for _, a := range spans[0].Attributes() {
+			if string(a.Key) == AttrAppErrorCode {
+				codeVal = a.Value.AsString()
+			}
+		}
+		if codeVal != "INSUFFICIENT_BALANCE" {
+			t.Errorf("app.error.code = %q, want INSUFFICIENT_BALANCE", codeVal)
+		}
+		if spans[0].Status().Code != codes.Error || spans[0].Status().Description != "balance too low" {
+			t.Errorf("status = %+v, want Error/'balance too low'", spans[0].Status())
+		}
+		if len(spans[0].Events()) != 1 || spans[0].Events()[0].Name != "exception" {
+			t.Errorf("events = %v, want 1 exception event", spans[0].Events())
+		}
+	})
+
+	t.Run("code only sets error status to code; WithoutSpanErrorStatus leaves status unset", func(t *testing.T) {
+		rec := tracetest.NewSpanRecorder()
+		tp := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(rec))
+		tracer := tp.Tracer("test")
+
+		_, s1 := Start(context.Background(), tracer, "biz.CodeOnly")
+		s1.RecordAppError("QUOTA_EXCEEDED", nil)
+		s1.Span.End()
+
+		_, s2 := Start(context.Background(), tracer, "biz.TagOnly")
+		s2.RecordAppError("SOFT_WARN", errors.New("soft fail"), WithoutSpanErrorStatus())
+		s2.Span.End()
+
+		spans := rec.Ended()
+		if len(spans) != 2 {
+			t.Fatalf("expected 2 spans, got %d", len(spans))
+		}
+		if spans[0].Status().Code != codes.Error || spans[0].Status().Description != "QUOTA_EXCEEDED" {
+			t.Errorf("s1 status = %+v, want Error/QUOTA_EXCEEDED", spans[0].Status())
+		}
+		if spans[1].Status().Code != codes.Unset {
+			t.Errorf("s2 status = %+v, want Unset", spans[1].Status())
+		}
+		if len(spans[1].Events()) != 1 || spans[1].Events()[0].Name != "exception" {
+			t.Errorf("s2 events = %v, want 1 exception event", spans[1].Events())
+		}
+	})
+
+	t.Run("noop on nil context or non-recording span", func(t *testing.T) {
+		RecordAppError(context.Background(), "NO_SPAN", errors.New("ignored"))
+		RecordSpanAppError(nil, "NIL_SPAN", errors.New("ignored"))
+	})
+}
+
 func singleCounterDP(t *testing.T, reader *sdkmetric.ManualReader, name string) metricdata.DataPoint[int64] {
 	t.Helper()
 	var rm metricdata.ResourceMetrics
